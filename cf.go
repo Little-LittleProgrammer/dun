@@ -200,36 +200,50 @@ func (c *CF) checkWSRules(zid string) error {
 	return nil
 }
 
-func (c *CF) rulesEdit(zid, phase, desc string, add map[string]any) error {
+// 只替换同名规则，保留其位置。回滚时重新读取其余规则，避免覆盖其他更改。
+func (c *CF) rulesEdit(zid, phase, desc string, add map[string]any, undo *rollback) error {
 	rules, err := c.RulesGet(zid, phase)
 	if err != nil {
 		return err
 	}
-	kept := []map[string]any{}
-	found := false
-	for _, r := range rules {
-		if d, _ := r["description"].(string); d == desc {
-			found = true
-			continue
+	var previous map[string]any
+	index := -1
+	for i, rule := range rules {
+		if rule["description"] == desc {
+			if index >= 0 {
+				return fmt.Errorf("%s 存在多条同名规则 %s，请核对", phase, desc)
+			}
+			index, previous = i, rule
 		}
-		kept = append(kept, r)
 	}
-	if add == nil && !found {
+	switch {
+	case index < 0 && add == nil:
 		return nil
+	case index < 0:
+		rules = append(rules, add)
+	case add == nil:
+		rules = slices.Delete(rules, index, index+1)
+	default:
+		rules[index] = add
 	}
-	if add != nil {
-		kept = append(kept, add)
+	if err := c.do("PUT", "/zones/"+zid+"/rulesets/phases/"+phase+"/entrypoint", map[string]any{"rules": rules}, nil); err != nil {
+		return err
 	}
-	return c.do("PUT", "/zones/"+zid+"/rulesets/phases/"+phase+"/entrypoint", map[string]any{"rules": kept}, nil)
+	if undo != nil {
+		*undo = append(*undo, func() error { return c.rulesEdit(zid, phase, desc, previous, nil) })
+	}
+	return nil
 }
 
-func (c *CF) RuleUpsert(zid, phase, desc string, rule map[string]any) error {
+func (c *CF) RuleUpsert(zid, phase, desc string, rule map[string]any, undo *rollback) error {
 	rule["description"] = desc
 	rule["enabled"] = true
-	return c.rulesEdit(zid, phase, desc, rule)
+	return c.rulesEdit(zid, phase, desc, rule, undo)
 }
 
-func (c *CF) RuleRemove(zid, phase, desc string) error { return c.rulesEdit(zid, phase, desc, nil) }
+func (c *CF) RuleRemove(zid, phase, desc string) error {
+	return c.rulesEdit(zid, phase, desc, nil, nil)
+}
 
 func (c *CF) Setting(zid, name string) string {
 	var r struct {

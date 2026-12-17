@@ -2,29 +2,32 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 )
 
 const (
-	baseDir     = "/etc/dun"
-	statePath   = baseDir + "/state.json"
-	cfPath      = baseDir + "/cf.json"
-	sbBin       = baseDir + "/bin/sing-box"
-	sbConf      = baseDir + "/sing-box.json"
-	certDir     = baseDir + "/cert"
-	certFile    = certDir + "/fullchain.pem"
-	keyFile     = certDir + "/key.pem"
-	acmeKeyPath = baseDir + "/acme-account.key"
-	linksPath   = baseDir + "/links.txt"
-	customPath  = baseDir + "/cfip.txt"
-	wetestPath  = baseDir + "/cfip-wetest.json"
-	rulesDir    = baseDir + "/rules"
-	selfPath    = "/usr/local/bin/dun"
-	svcBox      = "dun-sb"
-	svcWeb      = "dun"
-	rulePrefix  = "dun ws "
-	repo        = "byJoey/dun"
+	baseDir        = "/etc/dun"
+	statePath      = baseDir + "/state.json"
+	presetPinsPath = baseDir + "/preset-pins.json"
+	clashRulesPath = baseDir + "/clash-rules.yaml"
+	cfPath         = baseDir + "/cf.json"
+	sbBin          = baseDir + "/bin/sing-box"
+	sbConf         = baseDir + "/sing-box.json"
+	certDir        = baseDir + "/cert"
+	certFile       = certDir + "/fullchain.pem"
+	keyFile        = certDir + "/key.pem"
+	acmeKeyPath    = baseDir + "/acme-account.key"
+	linksPath      = baseDir + "/links.txt"
+	customPath     = baseDir + "/cfip.txt"
+	wetestPath     = baseDir + "/cfip-wetest.json"
+	rulesDir       = baseDir + "/rules"
+	selfPath       = "/usr/local/bin/dun"
+	svcBox         = "dun-sb"
+	svcWeb         = "dun"
+	rulePrefix     = "dun ws "
+	repo           = "Little-LittleProgrammer/dun"
 )
 
 type DNSRecord struct {
@@ -127,12 +130,22 @@ type WarpAcct struct {
 
 // 分流规则：Items 是规范化后的条目，比如 geosite:openai、claude.ai、tiktok
 type Rule struct {
-	Out   string   `json:"out"` // 出站名；direct 直连，block 拦截
+	Pin   bool     `json:"pin,omitempty"` // 锁定所选出站，跳过主备切换
+	Out   string   `json:"out"`           // 出站名；direct 直连，block 拦截
 	Items []string `json:"items"`
 	Label string   `json:"label,omitempty"` // 预设的名字，自己填的为空
 }
 
+type Failover struct {
+	Primary string `json:"primary"`
+	Backup  string `json:"backup"`
+	Port    int    `json:"port"`
+	Secret  string `json:"secret"`
+}
+
 type State struct {
+	Failover  *Failover   `json:"failover,omitempty"`
+	NodeMode  string      `json:"node_mode,omitempty"`
 	IP4       string      `json:"ip4,omitempty"`
 	IP6       string      `json:"ip6,omitempty"`
 	PortMode  string      `json:"port_mode,omitempty"` // direct 或 mapped，旧版 nat 只反映地址是否一致
@@ -152,6 +165,40 @@ type State struct {
 	TestPass  string      `json:"test_pass,omitempty"`
 }
 
+// 每次创建预设规则时读取，避免管理菜单用旧快照覆盖手动编辑的文件。
+func readPresetPins(path string) (map[string]bool, error) {
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return make(map[string]bool), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var values map[string]*bool
+	if err := json.Unmarshal(b, &values); err != nil {
+		return nil, fmt.Errorf("%s 格式错误：%w", path, err)
+	}
+	if values == nil {
+		return nil, fmt.Errorf("%s 应为 JSON 对象", path)
+	}
+	pins := make(map[string]bool, len(values))
+	for key, value := range values {
+		if !presetKey.MatchString(key) || value == nil {
+			return nil, fmt.Errorf("%s 的 %q 无效，请使用小写预设名和 true 或 false", path, key)
+		}
+		pins[key] = *value
+	}
+	return pins, nil
+}
+
+func writePresetPins(path string, pins map[string]bool) error {
+	b, err := json.MarshalIndent(pins, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, append(b, '\n'), 0600)
+}
+
 func loadState() *State {
 	st := &State{}
 	if b, err := os.ReadFile(statePath); err == nil {
@@ -163,10 +210,17 @@ func loadState() *State {
 }
 
 func (s *State) save() {
-	b, _ := json.MarshalIndent(s, "", "  ")
-	if err := writeFileAtomic(statePath, b, 0600); err != nil {
+	if err := s.persist(); err != nil {
 		die("保存状态失败: %v", err)
 	}
+}
+
+func (s *State) persist() error {
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(statePath, b, 0600)
 }
 
 func (s *State) installed() bool {
@@ -177,12 +231,27 @@ func (s *State) installed() bool {
 func (s *State) needTLS() bool { return s.Reality != nil || s.AnyTLS != nil || s.Hy2 != nil }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	return publishFile(path, data, mode, os.Rename)
+}
+
+func publishFile(path string, data []byte, mode os.FileMode, publish func(string, string) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".dun-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(f.Name())
+	if err = f.Chmod(mode); err == nil {
+		_, err = f.Write(data)
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return publish(f.Name(), path)
 }

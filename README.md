@@ -17,13 +17,13 @@ dun 是一个 Go 写的单文件程序。节点由官方 sing-box 跑，伪装�
 登录 VPS，执行：
 
 ```bash
-bash <(curl -fsSL https://github.com/byJoey/dun/releases/latest/download/install.sh)
+bash <(curl -fsSL https://github.com/Little-LittleProgrammer/dun/releases/latest/download/install.sh)
 ```
 
 Alpine 默认没有 bash 和 curl，换成这一条：
 
 ```sh
-wget -qO- https://github.com/byJoey/dun/releases/latest/download/install.sh | sh
+wget -qO- https://github.com/Little-LittleProgrammer/dun/releases/latest/download/install.sh | sh
 ```
 
 菜单里选 `4` 三个一起装。中间会让你选 Cloudflare 凭据类型和域名，其他问题一路回车用默认值就行。装完屏幕上会打出订阅地址，复制进客户端就能用。
@@ -61,7 +61,7 @@ dun uninstall            # 全部卸载
 
 ## 分流
 
-Clash 订阅自带分流规则，导入就能用：
+Clash 的分组和匹配规则保存在 `/etc/dun/clash-rules.yaml`。可以直接编辑其中的 `proxy-groups` 和 `rules`，客户端下次刷新订阅时生效。节点列表由 dun 自动生成。默认分组如下。
 
 | 分组 | 默认 | 管哪些 |
 |---|---|---|
@@ -83,9 +83,78 @@ v2rayN、Shadowrocket 用的 `/sub` 订阅装不下规则，用客户端自带�
 
 ## 服务端分流：WARP 和落地代理
 
-上面的分流是在客户端里选节点。这里是另一层：流量到了 VPS 以后从哪出去。比如 ChatGPT、Claude、Gemini 嫌 VPS 的 IP 不干净，就让这部分走 Cloudflare 的 WARP；想要家宽 IP，就让它走你买的住宅代理。客户端什么都不用改，所有协议的节点一起生效。
+客户端选择连接哪个节点，服务端分流决定请求到达 VPS 后从哪个出口发出。所有协议共用服务端规则。
 
-菜单第 21 项进去，先加出站，再加规则。
+菜单 21 可以直接选择原生出口。使用 WARP 或第三方代理时，先添加出站。
+
+### 让 Google 走原生 IPv6
+
+```bash
+dun out test direct:4 direct:6    # 分别探测本机两个出口
+dun route ls                      # 查看已有规则的顺序
+dun route add direct:6 google     # 新增 Google 规则
+dun route final prefer:4          # 可选，其他目标优先 IPv4
+```
+
+如果已经有 Google 规则，用 `dun route set 2 direct:6` 修改第 2 条，序号以 `dun route ls` 为准。命中多条时按列表顺序选第一条，包括 IPv4、IPv6 和 IP 段规则。更靠前的 AI 规则可能先匹配 Gemini。
+
+同一条规则包含域名和 IP 条件时，先匹配域名。需要判断 IP 条件时，VPS 会先解析域名，后续代理可能收到解析后的地址。如需让支持远程解析的代理接收原始域名，请把对应域名规则放在 IP 规则前面。
+
+`direct:4` 和 `direct:6` 只使用指定地址族。客户端提交域名时，服务器按该地址族解析。命中规则的纯 IP 目标若地址族相反，连接会被拒绝。`prefer:4` 和 `prefer:6` 在解析域名时优先对应地址族，允许另一族参与连接。`direct` 恢复默认直连。规则里的 `ipv4`、`ipv6` 用于匹配单栈目标。
+
+`dun out test` 会探测本机已记录的地址族和已添加的出站。输出包括 Cloudflare 看到的出口 IP、地区、耗时，以及 Google 搜索返回的域名和 YouTube 网页地区。这两个信号仅供参考，登录账号后看到的地区可能不同。页面未返回可识别的信息时显示未知。
+
+### 部署后编辑服务端预设
+
+首次运行管理命令或启动服务时，dun 会在 `/etc/dun/` 创建缺少的分流配置文件。升级时会沿用已有文件。
+
+`presets.json` 按菜单顺序保存所有预设。可以增删预设、调整顺序或修改匹配内容。例如只需要一个工作分组时，文件内容可以写成下面这样。
+
+```json
+[
+  {"key": "work", "label": "工作", "items": "example.org,full:docs.example.net"}
+]
+```
+
+`key` 是唯一的命令行名称，用小写字母或数字开头，可包含小写字母、数字、下划线和短横线。`label` 在菜单中显示，`items` 使用下文的规则写法。保存后执行 `dun route presets` 查看结果，执行 `dun route add direct:6 work` 创建规则。写入 `[]` 可清空预设，菜单仍可手动填写规则。
+
+创建规则时会保存当时的匹配内容和出口锁定状态。修改或删除预设只影响以后新建的规则。要替换已有规则的匹配内容，可以删除后重新添加，注意检查匹配顺序。
+
+### 部署后配置出口锁定
+
+首次运行管理命令时，dun 会创建 `/etc/dun/preset-pins.json`，初始内容为 `{}`。所有预设都按同一方式读取配置。`true` 表示锁定所选出站，`false` 或省略该项表示跟随主备设置。例如只让以后新建的 AI 规则锁定出口，可以写入以下内容。
+
+```json
+{
+  "ai": true,
+  "google": false
+}
+```
+
+菜单 21 第 11 项和 `dun route pin-default` 都会写入这份文件。修改后重新打开添加规则的界面或执行下一次 `dun route add` 即可生效，无需重启。`dun route presets` 可查看允许的预设名和当前默认值。
+
+每条规则在创建时保存自己的锁定状态。已有规则可以在菜单 21 第 10 项或按序号修改。旧版规则和手动填写的自定义规则初始跟随主备设置。
+
+```bash
+dun route pin-default google on   # 以后新建的 Google 规则锁定出口
+dun route ls                      # 查看现有规则序号和锁定状态
+dun route pin 2 on                # 锁定第 2 条规则当前选择的出口
+dun route pin 2 off               # 第 2 条规则重新跟随主备设置
+```
+
+锁定后，匹配这条规则的连接跳过自动故障切换。所选出口不可用时，连接可能失败。`dun route set` 可以手动更换出口，锁定状态会保留。使用 `prefer:4` 或 `prefer:6` 时仍允许地址族回落。运营商和 WARP 分配的公网 IP 可能变化。
+
+### 可选的 WARP 故障切换
+
+```bash
+dun route failover direct:6 warp  # 已添加 WARP，原生 IPv6 为主
+dun route failover warp direct:6  # 反过来，WARP 为主
+dun route failover off            # 关闭
+```
+
+菜单 21 第 8 项可配置一组主备出口，原生出口按本机已检测到的地址族选择。指向主出口且未锁定的规则会参与切换，默认去向指向主出口时也会参与。没有流量规则参与时只保存设置，添加参与切换的规则后自动开始探测。启用后，sing-box 通过带随机密钥的本机控制接口切换新连接。dun 每 5 分钟左右检查两条线路对 Cloudflare 的连通性，主出口连续失败 3 次且备用可用时切换，连续恢复 3 次后切回。两次切换至少间隔 15 分钟。重启 sing-box 后从主出口开始。`dun route ls` 显示当前模式。
+
+菜单 21 第 12 项或 `dun out history` 可查看手动测试、主备探测发现的出口变化和自动切换。dun 在本机 `/etc/dun/exit-history.json` 保留最近 200 条，含时间、出口名称、IP、地址族、地区和 ASN。查询 ASN 时将出口 IP 提交给 RIPEstat。Google 和 YouTube 地区查询仅在手动诊断时执行，故障切换依据是连通性。
 
 ### 出站
 
@@ -140,12 +209,12 @@ geosite:openai,geosite:apple,tiktok,ai.google.dev,claude.ai,geoip:telegram
 
 规则从上往下匹配，都没匹配到的算「其他流量」，默认直连，也可以改成全走 WARP 或者某个落地。规则的去向除了出站，还能选直连和拦截。
 
-常用的做成了预设，菜单里可以多选：
+菜单里可以多选预设。下面列出 `presets.json` 的初始内容。
 
 | 预设 | 管哪些 |
 |---|---|
 | `ai` | ChatGPT、Claude、Gemini 等，`geosite:category-ai-!cn` 再补几条 Google AI 的域名 |
-| `google` | Google 全家，解决人机验证和送中 |
+| `google` | Google 服务 |
 | `youtube` | YouTube |
 | `stream` | Netflix、Disney+、HBO、Prime Video、Hulu |
 | `tiktok` | TikTok |
@@ -209,7 +278,8 @@ dun route rm 2
 | 17 | 更换节点域名，证书一起换 |
 | 18 | 更换 Cloudflare 凭据或域名，换了账号节点会跟着搬到新域名 |
 | 20 | 全部卸载 |
-| 21 | 出站分流：WARP、导入落地代理、分流规则、其他流量走哪、测出口 |
+| 21 | 原生出站、WARP、落地代理、分流规则、出口检测和故障切换 |
+| 22 | 选择直连节点的订阅地址模式 |
 
 ## 常见问题
 
@@ -312,7 +382,17 @@ Let's Encrypt 是顺着公网的 NS 委托去查验证记录的，域名的 NS �
 
 **机器换 IP 了怎么办？**
 
-输入 `dun syncip`，解析改成新 IP。订阅会自动跟着变，客户端更新一下订阅就行。
+输入 `dun syncip`。每次都会核对 Cloudflare 上的记录，按 ID 更新节点和 WS 解析，保留其他同名记录。探测不到原有地址族时，回车保留上次地址。同步失败会尝试撤销已完成的更新，可以再次执行。成功后刷新客户端订阅。
+
+**客户端怎么选 IPv4 和 IPv6？**
+
+菜单 22 或 `dun nodes dual` 可在通用订阅、Clash 配置、链接和二维码里同时生成带 `-v4` 和 `-v6` 的直连节点。两组共用证书域名、凭据和外网端口，需要两边都放行对应端口。也可用 `dun nodes ipv4`、`dun nodes ipv6` 单选，`dun nodes auto` 恢复原来的生成方式。这个设置只影响发布的连接地址。节点域名和 CF 回源解析仍优先使用 A 记录，只有 IPv6 时使用 AAAA。公网 IP 检测只能确认出站，请从客户端验证入站。
+
+**怎样换一台 VPS？**
+
+在新 VPS 上按首次安装流程重新配置协议、域名和分流，客户端导入新机生成的订阅。
+
+如果要在旧机上卸载 dun 并保留 Cloudflare 解析、规则及 WARP 账号，先确认旧机的 `dun help` 列出了 `--local-only`，再执行 `dun uninstall --local-only`。该命令会移除本机 dun、sing-box、相关服务、日志文件和 `/etc/dun/` 下的全部配置、证书及密钥，并清理跳端口规则和带标记的 iptables 放行规则。旧版可能忽略额外参数并执行完整卸载。
 
 **WARP 连不上？**
 

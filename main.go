@@ -9,10 +9,14 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 var version = "dev"
+var managementLock *os.File
 
 func usage() {
 	fmt.Printf(`dun %s：Reality 偷自己 / AnyTLS / CF WS 一键节点
@@ -27,17 +31,24 @@ func usage() {
   dun upgrade                  更新 dun 自己
   dun renew                    立即续期证书（平时会自动续）
   dun bbr                      开启 BBR
+  dun nodes <auto|ipv4|ipv6|dual>   订阅和链接的入站地址模式
   dun syncip                   IP 变了以后同步解析
   dun rehost                   更换节点域名（证书一起换）
-  dun uninstall                全部卸载
+  dun uninstall                全部卸载，清理关联的 Cloudflare 资源并注销 WARP
+  dun uninstall --local-only   删除本机 dun 服务、配置和证书，保留 Cloudflare 资源和 WARP 账号
 
 出站分流（服务端）：
   dun warp [WARP+授权码]       添加 WARP 出站，已有就测一下
   dun out add <链接> [名字]    导入出站：vless/vmess/trojan/ss/hy2/tuic/anytls/wireguard/socks5/http 链接，
                                IP:端口:用户:密码，sing-box JSON，WireGuard 配置文件路径
   dun out ls|test [名字]|rm <名字>
-  dun route add <出站|direct|block> <规则>
-                               规则逗号分隔：geosite:openai,claude.ai,tiktok；也可以写预设名 ai、stream
+  dun out history              查看出口变化和自动切换记录
+  dun route failover <主出口> <备用出口> | off
+  dun route pin <序号> on|off   锁定或解锁一条规则的出口
+  dun route pin-default <预设名> on|off   仅影响以后添加的规则
+  dun route set <序号> <出口>
+  dun route add <出站|direct|direct:4|direct:6|prefer:4|prefer:6|block> <规则>
+                               规则用逗号分隔，也可以填写 dun route presets 列出的预设名
   dun route ls|rm <序号>|presets
   dun route final <出站|direct>  没匹配到规则的流量走哪
 `, version)
@@ -87,6 +98,7 @@ func firstSetup() *State {
 	ensureCA()
 	installSelf()
 	st := loadState()
+	initRoutingFiles(baseDir)
 	if !exists(sbBin) {
 		sbInstall("")
 	}
@@ -124,7 +136,27 @@ func firstSetup() *State {
 	return st
 }
 
+func validateArgs(args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	switch args[0] {
+	case "uninstall":
+		if len(args) != 1 && (len(args) != 2 || args[1] != "--local-only") {
+			return fmt.Errorf("用法：dun uninstall [--local-only]")
+		}
+	case "nodes":
+		if len(args) != 2 || !slices.Contains([]string{"auto", "ipv4", "ipv6", "dual"}, args[1]) {
+			return fmt.Errorf("用法：dun nodes <auto|ipv4|ipv6|dual>")
+		}
+	}
+	return nil
+}
+
 func main() {
+	if err := validateArgs(os.Args[1:]); err != nil {
+		die("%v", err)
+	}
 	args := append(os.Args[1:], "", "")
 	switch args[0] {
 	case "version", "-v", "--version":
@@ -147,6 +179,25 @@ func main() {
 	detectOS()
 	if initSys == "" {
 		die("没找到 systemd 或 OpenRC，这个系统用不了")
+	}
+	// 管理进程持有菜单中的完整快照，禁止另一进程用过期状态覆盖它。
+	if err := os.MkdirAll(baseDir, 0700); err != nil {
+		die("创建配置目录失败：%v", err)
+	}
+	lock, err := os.Open(baseDir)
+	if err != nil {
+		die("打开配置目录失败：%v", err)
+	}
+	defer lock.Close()
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		die("配置目录加锁失败，请先关闭其他管理会话：%v", err)
+	}
+	managementLock = lock
+	if args[0] == "uninstall" && args[1] == "--local-only" {
+		if confirm("删除本机 dun、sing-box 服务和 /etc/dun 下的全部配置、证书及密钥？Cloudflare 资源和 WARP 账号将保留", false) {
+			removeLocal()
+		}
+		return
 	}
 	st := firstSetup()
 	switch args[0] {
@@ -176,6 +227,7 @@ func main() {
 		}
 		showLinks(st)
 	case "remove":
+		oldSub := subBase(st)
 		switch args[1] {
 		case "reality":
 			removeReality(st)
@@ -189,6 +241,7 @@ func main() {
 			usage()
 			os.Exit(1)
 		}
+		subMoved(st, oldSub)
 	case "links":
 		showLinks(st)
 	case "mihomo":
@@ -225,7 +278,13 @@ func main() {
 	case "bbr":
 		enableBBR()
 	case "syncip":
-		syncIP(st)
+		if err := syncIP(st); err != nil {
+			die("%v", err)
+		}
+	case "nodes":
+		if err := setNodeMode(st, args[1]); err != nil {
+			die("%v", err)
+		}
 	case "rehost":
 		changeNodeHost(st)
 	case "uninstall":

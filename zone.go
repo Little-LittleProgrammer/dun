@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
 )
 
 // ── 换凭据、换域名 ────────────────────────────────────
@@ -96,7 +95,7 @@ func changeCF(st *State) {
 		return
 	}
 	if err := moveZone(st, cfLoad(), c, &Zone{ID: target.ID, Name: target.Name, NS: target.NS}); err != nil {
-		warn("没搬成，凭据和节点都还是原来的：%v", err)
+		warn("迁移失败：%v", err)
 		return
 	}
 	warn("订阅地址和节点链接都换了，客户端里要重新导入")
@@ -106,13 +105,7 @@ func changeCF(st *State) {
 func moveZone(st *State, oldC, c *CF, z *Zone) error {
 	ns := *st
 	ns.Zone = z
-	var undo []func()
-	fail := func(err error) error {
-		for i := len(undo) - 1; i >= 0; i-- {
-			undo[i]()
-		}
-		return err
-	}
+	var undo rollback
 	// 子域名先都问完，再动 Cloudflare
 	if st.TLS != nil {
 		mid := randLabel(5) + "." + z.Name
@@ -131,31 +124,19 @@ func moveZone(st *State, oldC, c *CF, z *Zone) error {
 		ns.WS = &w
 	}
 	if t := ns.TLS; t != nil {
-		id, err := dnsPut(&ns, c, t.Host, false)
+		id, err := dnsPut(&ns, c, t.Host, false, t.Backup)
 		if err != nil {
-			dnsDrop(&ns, c, t.Host, "", t.Backup)
-			return fail(fmt.Errorf("添加解析 %s 失败：%v", t.Host, err))
+			return undo.undo(fmt.Errorf("添加解析 %s 失败：%v", t.Host, err))
 		}
 		t.RecordID = id
-		undo = append(undo, func() { dnsDrop(&ns, c, t.Host, t.RecordID, t.Backup) })
+		undo = append(undo, func() error { return dnsDrop(&ns, c, t.Host, t.RecordID, t.Backup) })
 		ok("解析 %s → %s（仅 DNS）", t.Host, st.srvAddr())
 	}
 	if w := ns.WS; w != nil {
-		id, err := dnsPut(&ns, c, w.Host, true)
-		if err != nil {
-			dnsDrop(&ns, c, w.Host, "", w.Backup)
-			return fail(fmt.Errorf("添加解析 %s 失败：%v", w.Host, err))
+		if err := prepareWS(&ns, c, &undo); err != nil {
+			return undo.undo(err)
 		}
-		w.RecordID = id
-		undo = append(undo, func() { dnsDrop(&ns, c, w.Host, w.RecordID, w.Backup) })
 		ok("解析 %s → %s（CF 代理）", w.Host, st.srvAddr())
-		undo = append(undo, func() {
-			c.RuleRemove(z.ID, "http_request_origin", rulePrefix+w.Host)
-			c.RuleRemove(z.ID, "http_config_settings", rulePrefix+w.Host)
-		})
-		if err := wsRulesPut(&ns, c); err != nil {
-			return fail(err)
-		}
 		ok("CF 回源规则：%s → 端口 %d，SSL 只对这个子域名用 Flexible", w.Host, w.PubPort)
 	}
 	var chain, key []byte
@@ -163,31 +144,27 @@ func moveZone(st *State, oldC, c *CF, z *Zone) error {
 		info("申请证书 %s（DNS 验证，大概半分钟）", ns.TLS.CertName)
 		var err error
 		if chain, key, err = obtainCert(&ns, c); err != nil {
-			return fail(fmt.Errorf("证书申请失败：%v", err))
+			return undo.undo(fmt.Errorf("证书申请失败：%v", err))
 		}
 		ok("证书已签发")
 	}
 	// 都备齐了，切过去
-	prevCur := cfCur
-	oldRaw, oldErr := os.ReadFile(cfPath)
-	if err := cfWrite(c); err != nil {
-		return fail(err)
-	}
-	if chain != nil {
-		if err := saveCert(chain, key); err != nil {
-			if oldErr == nil {
-				writeFileAtomic(cfPath, oldRaw, 0600)
-			} else {
-				os.Remove(cfPath)
-			}
-			cfCur = prevCur
-			return fail(fmt.Errorf("证书保存失败：%v", err))
+	if err := applyConfig(&ns, func() error {
+		if err := cfWrite(c); err != nil {
+			return err
 		}
+		if chain != nil {
+			return saveCert(chain, key)
+		}
+		return nil
+	}); err != nil {
+		return undo.undo(err)
 	}
-	ok("Cloudflare 凭据已保存")
 	old := *st
-	st.Zone, st.TLS, st.WS = ns.Zone, ns.TLS, ns.WS
-	applyAll(st)
+	*st = ns
+	if st.WS != nil {
+		enableWebSockets(c, z.ID)
+	}
 	ok("节点已经搬到 %s", z.Name)
 	zoneCleanup(&old, oldC, c)
 	return nil

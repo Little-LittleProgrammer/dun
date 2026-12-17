@@ -16,6 +16,14 @@ func outLabel(name string) string {
 		return "直连"
 	case "block":
 		return "拦截"
+	case "direct:4":
+		return "仅原生 IPv4"
+	case "direct:6":
+		return "仅原生 IPv6"
+	case "prefer:4":
+		return "原生 IPv4 优先"
+	case "prefer:6":
+		return "原生 IPv6 优先"
 	}
 	return name
 }
@@ -53,12 +61,103 @@ func ruleLine(i int, r *Rule) string {
 	if label == "" {
 		label = "自定义"
 	}
-	return fmt.Sprintf("%d. %s → %s：%s", i+1, label, outLabel(r.Out), clip(strings.Join(r.Items, ", "), 60))
+	return fmt.Sprintf("%d. %s → %s（%s） %s", i+1, label, outLabel(r.Out), pinLabel(r.Pin), clip(strings.Join(r.Items, ", "), 60))
+}
+
+func pinLabel(pin bool) string {
+	if pin {
+		return "锁定出口"
+	}
+	return "跟随主备设置"
+}
+
+func setPin(st *State, n int, pin bool) error {
+	if n < 1 || n > len(st.Rules) {
+		return fmt.Errorf("规则序号无效，请用 dun route ls 查看")
+	}
+	r := st.Rules[n-1]
+	if r.Pin != pin {
+		r.Pin = pin
+		if !commit(st) {
+			return fmt.Errorf("第 %d 条规则更新失败", n)
+		}
+	}
+	ok("%s", ruleLine(n-1, r))
+	return nil
+}
+
+func setPresetPin(key string, pin bool) error {
+	presets, pins, err := readPresets(baseDir)
+	if err != nil {
+		return err
+	}
+	p := presets.byKey(key)
+	if p == nil {
+		return fmt.Errorf("没有这个预设，请用 dun route presets 查看")
+	}
+	pins[p.Key] = pin
+	if err := writePresetPins(presetPinsPath, pins); err != nil {
+		return err
+	}
+	ok("新建 %s 规则默认%s", p.Key, pinLabel(pin))
+	return nil
+}
+
+func pinMenu(st *State, defaults bool) {
+	var options []string
+	var presets presetList
+	if defaults {
+		var pins map[string]bool
+		var err error
+		presets, pins, err = readPresets(baseDir)
+		if err != nil {
+			warn("%v", err)
+			return
+		}
+		info("%s 中的设置仅在新建规则时生效", presetPinsPath)
+		for _, p := range presets {
+			options = append(options, p.Key+"（"+pinLabel(pins[p.Key])+"）")
+		}
+	} else {
+		for i, r := range st.Rules {
+			options = append(options, strings.TrimPrefix(ruleLine(i, r), fmt.Sprintf("%d. ", i+1)))
+		}
+	}
+	if len(options) == 0 {
+		warn("还没有规则")
+		return
+	}
+	i := choose(options, 1)
+	if i < 0 {
+		return
+	}
+	choice := choose([]string{"锁定出口，跳过自动故障切换", "跟随主备设置"}, 1)
+	if choice < 0 {
+		return
+	}
+	var err error
+	if defaults {
+		err = setPresetPin(presets[i].Key, choice == 0)
+	} else {
+		err = setPin(st, i+1, choice == 0)
+	}
+	if err != nil {
+		warn("%v", err)
+	}
 }
 
 func routeStatus(st *State) {
-	if len(st.Outbounds) == 0 && len(st.Rules) == 0 {
-		fmt.Fprintln(os.Stderr, "  还没有出站。先添加 WARP 或者导入一个出站，再加分流规则")
+	info("原生出站：direct:4 / direct:6（仅该地址族），prefer:4 / prefer:6（优先）")
+	if f := st.Failover; f != nil {
+		mode := "暂无参与切换的规则"
+		if st.activeFailover() != nil {
+			var err error
+			mode, err = f.mode("")
+			if err != nil {
+				mode = "未知"
+			}
+		}
+		info("故障切换：主 %s，备 %s，当前 %s", f.Primary, f.Backup, mode)
 	}
 	if len(st.Outbounds) > 0 {
 		fmt.Fprintln(os.Stderr, "  出站：")
@@ -71,14 +170,18 @@ func routeStatus(st *State) {
 		}
 	}
 	if len(st.Rules) > 0 {
+		for i, r := range st.Rules {
+			if effectiveTarget(st, r) != "" && compileRule(r).needsIP() {
+				info("第 %d 条含 IP 条件，检查该条件前 VPS 会解析域名。如需由代理解析，请把对应域名规则放在它之前", i+1)
+				break
+			}
+		}
 		fmt.Fprintln(os.Stderr, "  分流规则，从上往下匹配：")
 		for i, r := range st.Rules {
 			fmt.Fprintln(os.Stderr, "    "+ruleLine(i, r))
 		}
 	}
-	if len(st.Outbounds) > 0 || len(st.Rules) > 0 {
-		fmt.Fprintf(os.Stderr, "  其他流量 → %s\n", outLabel(finalOut(st)))
-	}
+	fmt.Fprintf(os.Stderr, "  其他流量 → %s\n", outLabel(finalOut(st)))
 	if !st.installed() {
 		warn("还没装协议，分流要装了协议才生效")
 	}
@@ -89,7 +192,8 @@ func routeMenu(st *State) {
 		hr()
 		routeStatus(st)
 		i := choose([]string{"添加 WARP", "添加出站：粘贴链接，或者 IP:端口:用户:密码", "添加分流规则",
-			"删除分流规则", "其他流量走哪（默认直连）", "测试出站", "删除出站"}, 1)
+			"删除分流规则", "其他流量走哪（默认直连）", "测试出口 IP 和地区", "删除出站", "WARP 故障切换", "修改已有规则的出站",
+			"锁定或解锁规则出口", "设置预设的默认锁定状态", "查看出口变化记录"}, 1)
 		switch i {
 		case -1:
 			return
@@ -125,6 +229,28 @@ func routeMenu(st *State) {
 			finalMenu(st)
 		case 5:
 			testAll(st, nil)
+		case 7:
+			failoverMenu(st)
+		case 9:
+			pinMenu(st, false)
+		case 10:
+			pinMenu(st, true)
+		case 11:
+			if err := showExitHistory(); err != nil {
+				warn("%v", err)
+			}
+		case 8:
+			if len(st.Rules) == 0 {
+				warn("还没有规则")
+				continue
+			}
+			n := askInt("规则序号（0 返回）", 0, 0, len(st.Rules))
+			if n > 0 {
+				if out := pickTarget(st); out != "" {
+					st.Rules[n-1].Out = out
+					commit(st)
+				}
+			}
 		case 6:
 			if len(st.Outbounds) == 0 {
 				warn("还没有出站")
@@ -196,17 +322,17 @@ func ensureTestPort(st *State) {
 
 // 改动先检查，过了才保存生效；不过就把内存里的状态退回去
 func commit(st *State) bool {
-	if err := tryConfig(st); err != nil {
-		warn("%v", err)
+	var err error
+	if st.installed() {
+		err = applyConfig(st, nil)
+	} else if err = tryConfig(st); err == nil {
+		err = st.persist()
+	}
+	if err != nil {
+		warn("配置应用失败：%v", err)
 		*st = *loadState()
-		warn("没有保存，配置还是原来的")
 		return false
 	}
-	if !st.installed() {
-		st.save()
-		return true
-	}
-	applyAll(st)
 	return true
 }
 
@@ -268,16 +394,20 @@ func importOuts(st *State, raw, name string, interactive bool) int {
 	return len(good)
 }
 
-func delOut(st *State, name string) {
+func delOut(st *State, name string) bool {
 	o := findOut(st, name)
 	if o == nil {
 		warn("没有叫 %s 的出站", name)
-		return
+		return false
 	}
 	var keep []*Rule
 	n := 0
-	for _, r := range st.Rules {
+	for i, r := range st.Rules {
 		if r.Out == name {
+			if r.Pin {
+				warn("第 %d 条规则锁定了 %s，删除出站前请先修改该规则的出口或解锁", i+1, name)
+				return false
+			}
 			n++
 			continue
 		}
@@ -295,11 +425,14 @@ func delOut(st *State, name string) {
 		}
 	}
 	st.Outbounds = outs
+	if f := st.Failover; f != nil && (f.Primary == name || f.Backup == name) {
+		st.Failover = nil
+	}
 	if len(outs) == 0 {
 		st.TestPort, st.TestPass = 0, ""
 	}
 	if !commit(st) {
-		return
+		return false
 	}
 	if o.Warp != nil {
 		warpUnregister(o)
@@ -309,33 +442,7 @@ func delOut(st *State, name string) {
 	} else {
 		ok("已删除出站 %s", name)
 	}
-}
-
-func testAll(st *State, names []string) {
-	if len(st.Outbounds) == 0 {
-		warn("还没有出站")
-		return
-	}
-	for _, o := range st.Outbounds {
-		if len(names) > 0 && !contains(names, o.Name) {
-			continue
-		}
-		fmt.Fprintf(os.Stderr, "  %-12s ", o.Name)
-		if e, err := testOut(st, o, 2); err != nil {
-			fmt.Fprintf(os.Stderr, "\033[33m不通：%v\033[0m\n", err)
-		} else {
-			fmt.Fprintf(os.Stderr, "\033[32m通\033[0m  %s\n", e)
-		}
-	}
-}
-
-func contains(ss []string, s string) bool {
-	for _, x := range ss {
-		if x == s {
-			return true
-		}
-	}
-	return false
+	return true
 }
 
 // ── WARP ────────────────────────────────────────────
@@ -416,7 +523,7 @@ func warpMenu(st *State) {
 	o := warpOut(st)
 	if o == nil {
 		if addWarp(st, "") {
-			info("下一步：添加分流规则，选 %s。不知道选什么就选第 1 个 AI", warpOut(st).Name)
+			info("下一步：添加分流规则，选 %s", warpOut(st).Name)
 		}
 		return
 	}
@@ -481,8 +588,9 @@ func pickTarget(st *State) string {
 		ks, ls = append(ks, o.Name), append(ls, o.Name+"  "+o.Kind)
 	}
 	ks, ls = append(ks, "direct", "block"), append(ls, "直连", "拦截")
-	if len(st.Outbounds) == 0 {
-		info("还没有出站，规则只能选直连或拦截。要走 WARP 先添加 WARP")
+	for _, name := range nativeTargets {
+		ks = append(ks, name)
+		ls = append(ls, outLabel(name))
 	}
 	info("这些流量走哪：")
 	i := choose(ls, 1)
@@ -492,19 +600,24 @@ func pickTarget(st *State) string {
 	return ks[i]
 }
 
-const ruleHelp = `  逗号分隔，比如：geosite:openai,geosite:apple,claude.ai,tiktok
+const ruleHelp = `  逗号分隔，比如：geosite:apple,example.org,keyword:video
     geosite:xxx / geoip:xxx  用 MetaCubeX 的规则集
     带点的按域名后缀匹配，子域名也算；不带点的按关键词匹配
     full:x.com 只匹配这一个域名，regexp: 正则，IP 段直接写，比如 1.2.3.0/24`
 
 func addRuleMenu(st *State) {
+	presets, pins, err := readPresets(baseDir)
+	if err != nil {
+		warn("%v", err)
+		return
+	}
 	out := pickTarget(st)
 	if out == "" {
 		return
 	}
 	var ls []string
 	for _, p := range presets {
-		ls = append(ls, p.label)
+		ls = append(ls, p.Label+"（"+pinLabel(pins[p.Key])+"）")
 	}
 	ls = append(ls, "自己填")
 	for i, s := range ls {
@@ -526,9 +639,7 @@ func addRuleMenu(st *State) {
 	var add []*Rule
 	for _, k := range picks {
 		if k < len(presets) {
-			p := presets[k]
-			its, _, _ := parseItems(p.items)
-			add = append(add, &Rule{Out: out, Items: itemStrings(its), Label: presetShort(p)})
+			add = append(add, presets[k].rule(out, pins))
 			continue
 		}
 		fmt.Fprintln(os.Stderr, ruleHelp)
@@ -552,13 +663,6 @@ func addRuleMenu(st *State) {
 	addRules(st, add)
 }
 
-func presetShort(p preset) string {
-	if i := strings.Index(p.label, "："); i > 0 {
-		return p.label[:i]
-	}
-	return p.label
-}
-
 func addRules(st *State, add []*Rule) bool {
 	if len(add) == 0 {
 		return false
@@ -570,8 +674,8 @@ func addRules(st *State, add []*Rule) bool {
 	if !commit(st) {
 		return false
 	}
-	for _, r := range add {
-		ok("已添加：%s", strings.TrimPrefix(ruleLine(0, r), "1. "))
+	for i, r := range add {
+		ok("已添加 %s", ruleLine(len(st.Rules)-len(add)+i, r))
 	}
 	return true
 }
@@ -581,6 +685,10 @@ func finalMenu(st *State) {
 	for _, o := range st.Outbounds {
 		ks, ls = append(ks, o.Name), append(ls, o.Name+"  "+o.Kind)
 	}
+	for _, name := range nativeTargets {
+		ks = append(ks, name)
+		ls = append(ls, outLabel(name))
+	}
 	info("没匹配到规则的流量走哪：")
 	i := choose(ls, 1)
 	if i < 0 {
@@ -589,23 +697,24 @@ func finalMenu(st *State) {
 	setFinal(st, ks[i])
 }
 
-func setFinal(st *State, name string) {
+func setFinal(st *State, name string) bool {
 	if name == "direct" {
 		name = ""
 	}
 	if st.Final == name {
 		ok("其他流量本来就走%s", outLabel(name))
-		return
+		return true
 	}
 	st.Final = name
 	if !commit(st) {
-		return
+		return false
 	}
 	if name == "" {
 		ok("其他流量走直连")
 	} else {
 		ok("其他流量都走 %s，速度和稳定性跟着它走", name)
 	}
+	return true
 }
 
 // ── 命令行 ───────────────────────────────────────────
@@ -668,11 +777,19 @@ func outCmd(st *State, args []string) {
 		if len(args) < 2 {
 			die("用法：dun out rm <名字>")
 		}
-		delOut(st, args[1])
+		if !delOut(st, args[1]) {
+			os.Exit(1)
+		}
 	case "test":
-		testAll(st, args[1:])
+		if !testAll(st, args[1:]) {
+			os.Exit(1)
+		}
+	case "history":
+		if err := showExitHistory(); err != nil {
+			die("%v", err)
+		}
 	default:
-		die("用法：dun out [add|ls|rm|test]")
+		die("用法：dun out [add|ls|rm|test|history]")
 	}
 }
 
@@ -683,6 +800,42 @@ func routeCmd(st *State, args []string) {
 		return
 	}
 	switch args[0] {
+	case "pin", "pin-default":
+		if len(args) != 3 || (args[2] != "on" && args[2] != "off") {
+			die("用法：dun route pin <规则序号> on|off 或 dun route pin-default <预设名> on|off")
+		}
+		pin := args[2] == "on"
+		var err error
+		if args[0] == "pin-default" {
+			err = setPresetPin(args[1], pin)
+		} else {
+			n, _ := strconv.Atoi(args[1])
+			err = setPin(st, n, pin)
+		}
+		if err != nil {
+			die("%v", err)
+		}
+	case "failover":
+		if len(args) < 2 || len(args) > 3 {
+			die("用法：dun route failover <主出口> <备用出口> 或 off")
+		}
+		if err := configureFailover(st, args[1], strings.Join(args[2:], "")); err != nil {
+			die("%v", err)
+		}
+		routeStatus(st)
+	case "set":
+		if len(args) != 3 {
+			die("用法：dun route set <序号> <出口>")
+		}
+		n, _ := strconv.Atoi(args[1])
+		if n < 1 || n > len(st.Rules) || (args[2] != "block" && !validTarget(st, args[2])) {
+			die("规则序号或出站无效")
+		}
+		st.Rules[n-1].Out = args[2]
+		if !commit(st) {
+			os.Exit(1)
+		}
+		ok("%s", ruleLine(n-1, st.Rules[n-1]))
 	case "add":
 		if len(args) < 3 {
 			die("用法：dun route add <出站|direct|block> <规则或预设名>")
@@ -694,24 +847,26 @@ func routeCmd(st *State, args []string) {
 		case "block", "reject", "拦截":
 			out = "block"
 		default:
-			if findOut(st, out) == nil {
+			if !validTarget(st, out) {
 				die("没有叫 %s 的出站，先 dun out ls 看看", out)
 			}
 		}
 		spec := strings.Join(args[2:], ",")
 		var add []*Rule
 		toks := nonEmpty(splitRule.Split(spec, -1))
-		allPreset := len(toks) > 0
-		for _, t := range toks {
-			allPreset = allPreset && presetByKey(t) != nil
+		presets, pins, err := readPresets(baseDir)
+		if err != nil {
+			die("%v", err)
 		}
-		if allPreset {
-			for _, t := range toks {
-				p := presetByKey(t)
-				its, _, _ := parseItems(p.items)
-				add = append(add, &Rule{Out: out, Items: itemStrings(its), Label: presetShort(*p)})
+		for _, token := range toks {
+			p := presets.byKey(token)
+			if p == nil {
+				add = nil
+				break
 			}
-		} else {
+			add = append(add, p.rule(out, pins))
+		}
+		if len(add) == 0 {
 			its, warns, err := parseItems(spec)
 			for _, w := range warns {
 				warn("%s", w)
@@ -742,15 +897,25 @@ func routeCmd(st *State, args []string) {
 		if len(args) < 2 {
 			die("用法：dun route final <出站|direct>")
 		}
-		if n := args[1]; n != "direct" && n != "直连" && findOut(st, n) == nil {
+		if n := args[1]; n != "直连" && !validTarget(st, n) {
 			die("没有叫 %s 的出站", n)
 		}
-		setFinal(st, map[bool]string{true: "", false: args[1]}[args[1] == "直连"])
+		if args[1] == "直连" {
+			args[1] = "direct"
+		}
+		if !setFinal(st, args[1]) {
+			os.Exit(1)
+		}
 	case "presets":
+		presets, pins, err := readPresets(baseDir)
+		if err != nil {
+			die("%v", err)
+		}
+		info("预设读取自 %s/presets.json，默认锁定设置读取自 %s", baseDir, presetPinsPath)
 		for _, p := range presets {
-			fmt.Printf("  %-9s %s\n           %s\n", p.key, p.label, p.items)
+			fmt.Printf("  %-9s %s（%s）\n           %s\n", p.Key, p.Label, pinLabel(pins[p.Key]), p.Items)
 		}
 	default:
-		die("用法：dun route [add|ls|rm|final|presets]")
+		die("用法：dun route [add|set|pin|pin-default|ls|rm|final|failover|presets]")
 	}
 }

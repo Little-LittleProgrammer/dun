@@ -329,6 +329,9 @@ func (s *State) usedPorts(skip string) map[int]string {
 			m[s.WS.Port] = "ws"
 		}
 	}
+	if s.Failover != nil {
+		m[s.Failover.Port] = "failover"
+	}
 	if s.TestPort > 0 {
 		m[s.TestPort] = "test"
 	}
@@ -449,22 +452,27 @@ func traceIP(network, u string) string {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, "ip=") {
-			return strings.TrimSpace(l[3:])
+		if strings.HasPrefix(l, "ip=") && resp.StatusCode == http.StatusOK {
+			ip := net.ParseIP(strings.TrimSpace(l[3:]))
+			if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || (network == "tcp4") != (ip.To4() != nil) {
+				return ""
+			}
+			return ip.String()
 		}
 	}
 	return ""
 }
 
+func publicIPs() (string, string) {
+	ip4 := traceIP("tcp4", "https://1.1.1.1/cdn-cgi/trace")
+	ip6 := traceIP("tcp6", "https://[2606:4700:4700::1111]/cdn-cgi/trace")
+	return ip4, ip6
+}
+
 func detectIP(st *State) {
-	oldIP4 := st.IP4
-	st.IP4 = traceIP("tcp4", "https://1.1.1.1/cdn-cgi/trace")
-	st.IP6 = traceIP("tcp6", "https://[2606:4700:4700::1111]/cdn-cgi/trace")
+	st.IP4, st.IP6 = publicIPs()
 	if st.IP4 == "" && st.IP6 == "" {
 		die("拿不到公网 IP，检查网络")
-	}
-	if oldIP4 != st.IP4 {
-		st.PortMode = ""
 	}
 	st.save()
 }

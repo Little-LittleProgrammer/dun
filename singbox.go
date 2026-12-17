@@ -2,8 +2,10 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -178,14 +180,19 @@ func sbConfig(st *State) (map[string]any, int) {
 	if len(sets) > 0 {
 		route["rule_set"] = sets
 	}
-	if len(st.Outbounds) > 0 || len(st.Rules) > 0 {
-		route["final"] = finalOut(st)
+	if len(st.Outbounds) > 0 || len(st.Rules) > 0 || st.Final != "" {
+		route["final"] = routeTag(finalOut(st))
 	}
 	cfg := map[string]any{
 		"log":       map[string]any{"level": "warn", "timestamp": true},
 		"inbounds":  inb,
 		"outbounds": outs,
 		"route":     route,
+	}
+	if f := st.activeFailover(); f != nil {
+		cfg["experimental"] = map[string]any{"clash_api": map[string]any{
+			"external_controller": f.address(), "secret": f.Secret, "default_mode": "primary",
+		}}
 	}
 	if len(eps) > 0 {
 		cfg["endpoints"] = eps
@@ -201,7 +208,7 @@ func tryConfig(st *State) error {
 	cfg, _ := sbConfig(st)
 	b, _ := json.MarshalIndent(cfg, "", "  ")
 	tmp := sbConf + ".try"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
+	if err := writeFileAtomic(tmp, b, 0600); err != nil {
 		return err
 	}
 	defer os.Remove(tmp)
@@ -211,39 +218,117 @@ func tryConfig(st *State) error {
 	return nil
 }
 
-// 先 check 再替换，检查不过旧配置不动
 func applyAll(st *State) {
-	st.save()
-	if err := ensureRuleSets(st); err != nil {
-		warn("规则集下载失败：%v", err)
+	if err := applyConfig(st, nil); err != nil {
+		die("配置应用失败：%v", err)
 	}
-	cfg, n := sbConfig(st)
-	b, _ := json.MarshalIndent(cfg, "", "  ")
-	if n == 0 {
-		writeFileAtomic(sbConf, b, 0600)
-		svcDisable(svcBox)
-	} else {
-		tmp := sbConf + ".check"
-		os.WriteFile(tmp, b, 0600)
-		if out, err := runOut(sbBin, "check", "-c", tmp); err != nil {
-			os.Remove(tmp)
-			die("sing-box 配置检查不通过，旧配置没动:\n%s", out)
+}
+
+func saveIPChange(st *State) error {
+	if st.installed() {
+		cfg, _ := sbConfig(st)
+		next, _ := json.MarshalIndent(cfg, "", "  ")
+		cur, err := os.ReadFile(sbConf)
+		if err != nil || !bytes.Equal(next, cur) {
+			return applyConfig(st, nil)
 		}
-		os.Rename(tmp, sbConf)
-		svcEnable(svcBox)
-		svcDo("restart", svcBox)
+	}
+	return st.persist()
+}
+
+// 文件恢复先于旧服务重启，确保旧证书、配置和订阅状态配套。
+func snapshotFiles(paths ...string) (rollback, error) {
+	var undo rollback
+	for _, file := range paths {
+		data, err := os.ReadFile(file)
+		if os.IsNotExist(err) {
+			undo = append(undo, func() error {
+				err := os.Remove(file)
+				if os.IsNotExist(err) {
+					return nil
+				}
+				return err
+			})
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		fi, err := os.Stat(file)
+		if err != nil {
+			return nil, err
+		}
+		undo = append(undo, func() error { return writeFileAtomic(file, data, fi.Mode().Perm()) })
+	}
+	return undo, nil
+}
+
+// prepare 在配置检查前安装配套证书和凭据，失败时和状态文件一起恢复。
+func applyConfig(st *State, prepare func() error) (err error) {
+	paths := []string{statePath, sbConf}
+	if prepare != nil {
+		paths = append(paths, cfPath, certFile, keyFile)
+	}
+	undo, err := snapshotFiles(paths...)
+	if err != nil {
+		return err
+	}
+	old, prev := loadState(), cfCur
+	restarted := false
+	defer func() {
+		if err == nil {
+			return
+		}
+		cfCur = prev
+		err = undo.undo(err)
+		if restarted {
+			if restoreErr := startConfigured(old); restoreErr != nil {
+				err = errors.Join(err, fmt.Errorf("恢复原服务失败：%w", restoreErr))
+			}
+		}
+	}()
+	if prepare != nil {
+		if err = prepare(); err != nil {
+			return err
+		}
+	}
+	if st.installed() {
+		if err = tryConfig(st); err != nil {
+			return err
+		}
+	}
+	cfg, _ := sbConfig(st)
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err = writeFileAtomic(sbConf, data, 0600); err != nil {
+		return err
+	}
+	if err = st.persist(); err != nil {
+		return err
+	}
+	restarted = true
+	if err = startConfigured(st); err != nil {
+		return err
 	}
 	cleanRuleSets(st)
+	return nil
+}
+
+func startConfigured(st *State) error {
 	hopApply(st)
-	if st.installed() {
-		svcEnable(svcWeb)
-		svcDo("restart", svcWeb)
-	} else {
-		svcDisable(svcWeb)
-	}
 	if !st.installed() {
+		svcDisable(svcBox)
+		svcDisable(svcWeb)
 		info("没有协议了，服务已停")
-		return
+		return nil
+	}
+	for _, svc := range []string{svcBox, svcWeb} {
+		svcEnable(svc)
+		if err := svcDo("restart", svc); err != nil {
+			return fmt.Errorf("重启 %s 失败：%w", svc, err)
+		}
 	}
 	// 等端口起来再报成功
 	want := []int{}
@@ -256,6 +341,12 @@ func applyAll(st *State) {
 	if st.WS != nil {
 		want = append(want, st.WS.Port, st.WS.Inner)
 	}
+	if st.TestPort > 0 && len(st.Outbounds) > 0 {
+		want = append(want, st.TestPort)
+	}
+	if f := st.activeFailover(); f != nil {
+		want = append(want, f.Port)
+	}
 	for i := 0; i < 20; i++ {
 		bad := 0
 		for _, p := range want {
@@ -266,16 +357,20 @@ func applyAll(st *State) {
 		if st.Hy2 != nil && udpOwner(st.Hy2.Port) != "ours" {
 			bad = st.Hy2.Port
 		}
-		if bad == 0 {
+		if bad == 0 && svcActive(svcWeb) && svcActive(svcBox) {
 			ok("服务已运行")
-			return
+			return nil
 		}
 		if i == 19 {
 			svcLog(30, false)
-			die("端口 %d 没起来，看上面的日志", bad)
+			if bad == 0 {
+				break
+			}
+			return fmt.Errorf("端口 %d 没起来，看上面的日志", bad)
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
+	return errors.New("服务启动超时")
 }
 
 // ── Hysteria2 端口跳跃 ───────────────────────────────

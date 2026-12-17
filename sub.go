@@ -258,18 +258,18 @@ func hostPort(a string, p int) string {
 
 func frag(s string) string { return url.PathEscape(s) }
 
-func linkReality(st *State, name string) string {
+func linkReality(st *State, name, addr string) string {
 	r := st.Reality
 	return fmt.Sprintf("vless://%s@%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s",
-		r.UUID, hostPort(strings.Trim(st.srvAddr(), "[]"), r.PubPort), st.TLS.Host, r.PublicKey, r.ShortID, frag(name))
+		r.UUID, hostPort(addr, r.PubPort), st.TLS.Host, r.PublicKey, r.ShortID, frag(name))
 }
 
-func linkAnyTLS(st *State, name string) string {
+func linkAnyTLS(st *State, name, addr string) string {
 	a := st.AnyTLS
-	return fmt.Sprintf("anytls://%s@%s/?sni=%s#%s", a.Password, hostPort(st.TLS.Host, a.PubPort), st.TLS.Host, frag(name))
+	return fmt.Sprintf("anytls://%s@%s/?sni=%s#%s", a.Password, hostPort(addr, a.PubPort), st.TLS.Host, frag(name))
 }
 
-func linkHy2(st *State, name string) string {
+func linkHy2(st *State, name, addr string) string {
 	h := st.Hy2
 	v := url.Values{}
 	v.Set("sni", st.TLS.Host)
@@ -278,7 +278,7 @@ func linkHy2(st *State, name string) string {
 	if h.HopStart > 0 {
 		v.Set("mport", fmt.Sprintf("%d-%d", h.HopStart, h.HopEnd))
 	}
-	return fmt.Sprintf("hysteria2://%s@%s/?%s#%s", h.Password, hostPort(st.TLS.Host, h.PubPort), v.Encode(), frag(name))
+	return fmt.Sprintf("hysteria2://%s@%s/?%s#%s", h.Password, hostPort(addr, h.PubPort), v.Encode(), frag(name))
 }
 
 func linkWS(st *State, a CFAddr) string {
@@ -293,13 +293,63 @@ type node struct {
 
 func q(s string) string { return strconv.Quote(s) }
 
-func buildNodes(st *State) []node {
+func (st *State) validateMode() error {
+	switch st.NodeMode {
+	case "", "auto":
+		return nil
+	case "ipv4", "ipv6", "dual":
+		if st.NodeMode != "ipv6" && st.IP4 == "" || st.NodeMode != "ipv4" && st.IP6 == "" {
+			return fmt.Errorf("%s 模式缺少公网地址，先用 dun nodes auto 或 dun syncip", st.NodeMode)
+		}
+		return nil
+	default:
+		return fmt.Errorf("用法：dun nodes <auto|ipv4|ipv6|dual>")
+	}
+}
+
+func setNodeMode(st *State, mode string) error {
+	if mode == "" {
+		return fmt.Errorf("当前 %s，用法：dun nodes <auto|ipv4|ipv6|dual>", first(st.NodeMode, "auto"))
+	}
+	next := *st
+	next.NodeMode = mode
+	if err := next.validateMode(); err != nil {
+		return err
+	}
+	if err := next.persist(); err != nil {
+		return err
+	}
+	*st = next
+	ok("直连节点使用 %s，客户端请刷新订阅。请确认对应地址族的公网端口可达", mode)
+	if st.installed() {
+		showLinks(st)
+	}
+	return nil
+}
+
+func directNodes(st *State) []node {
+	if st.TLS == nil {
+		return nil
+	}
+	type address struct{ reality, tls, suffix string }
+	addrs := []address{{strings.Trim(st.srvAddr(), "[]"), st.TLS.Host, ""}}
+	v4 := address{st.IP4, st.IP4, "-v4"}
+	v6 := address{st.IP6, st.IP6, "-v6"}
+	switch st.NodeMode {
+	case "ipv4":
+		addrs = []address{v4}
+	case "ipv6":
+		addrs = []address{v6}
+	case "dual":
+		addrs = []address{v4, v6}
+	}
 	var ns []node
 	base := nodeName()
-	if st.Reality != nil {
-		n := base + "-Reality"
-		r := st.Reality
-		ns = append(ns, node{n, linkReality(st, n), fmt.Sprintf(`  - name: %s
+	for _, addr := range addrs {
+		if st.Reality != nil {
+			n := base + "-Reality" + addr.suffix
+			r := st.Reality
+			ns = append(ns, node{n, linkReality(st, n, addr.reality), fmt.Sprintf(`  - name: %s
     type: vless
     server: %s
     port: %d
@@ -313,12 +363,12 @@ func buildNodes(st *State) []node {
     reality-opts:
       public-key: %s
       short-id: %s
-`, q(n), strings.Trim(st.srvAddr(), "[]"), r.PubPort, r.UUID, st.TLS.Host, r.PublicKey, q(r.ShortID))})
-	}
-	if st.AnyTLS != nil {
-		n := base + "-AnyTLS"
-		a := st.AnyTLS
-		ns = append(ns, node{n, linkAnyTLS(st, n), fmt.Sprintf(`  - name: %s
+`, q(n), q(addr.reality), r.PubPort, r.UUID, st.TLS.Host, r.PublicKey, q(r.ShortID))})
+		}
+		if st.AnyTLS != nil {
+			n := base + "-AnyTLS" + addr.suffix
+			a := st.AnyTLS
+			ns = append(ns, node{n, linkAnyTLS(st, n, addr.tls), fmt.Sprintf(`  - name: %s
     type: anytls
     server: %s
     port: %d
@@ -326,25 +376,32 @@ func buildNodes(st *State) []node {
     sni: %s
     client-fingerprint: chrome
     udp: true
-`, q(n), st.TLS.Host, a.PubPort, q(a.Password), st.TLS.Host)})
-	}
-	if h := st.Hy2; h != nil {
-		n := base + "-Hy2"
-		extra := ""
-		if h.HopStart > 0 {
-			extra += fmt.Sprintf("    ports: %d-%d\n    hop-interval: %d\n", h.HopStart, h.HopEnd, h.HopSec)
+`, q(n), q(addr.tls), a.PubPort, q(a.Password), st.TLS.Host)})
 		}
-		extra += fmt.Sprintf("    obfs: gecko\n    obfs-password: %s\n    obfs-min-packet-size: %d\n    obfs-max-packet-size: %d\n",
-			q(h.Obfs), h.CMinPkt, h.CMaxPkt)
-		ns = append(ns, node{n, linkHy2(st, n), fmt.Sprintf(`  - name: %s
+		if h := st.Hy2; h != nil {
+			n := base + "-Hy2" + addr.suffix
+			extra := ""
+			if h.HopStart > 0 {
+				extra += fmt.Sprintf("    ports: %d-%d\n    hop-interval: %d\n", h.HopStart, h.HopEnd, h.HopSec)
+			}
+			extra += fmt.Sprintf("    obfs: gecko\n    obfs-password: %s\n    obfs-min-packet-size: %d\n    obfs-max-packet-size: %d\n",
+				q(h.Obfs), h.CMinPkt, h.CMaxPkt)
+			ns = append(ns, node{n, linkHy2(st, n, addr.tls), fmt.Sprintf(`  - name: %s
     type: hysteria2
     server: %s
     port: %d
 %s    password: %s
     sni: %s
     alpn: [h3]
-`, q(n), st.TLS.Host, h.PubPort, extra, q(h.Password), st.TLS.Host)})
+`, q(n), q(addr.tls), h.PubPort, extra, q(h.Password), st.TLS.Host)})
+		}
 	}
+	return ns
+}
+
+func buildNodes(st *State) []node {
+	ns := directNodes(st)
+	base := nodeName()
 	if st.WS != nil {
 		w := st.WS
 		addrs := append([]CFAddr{{Addr: w.Host, Port: 443, Name: base + "-CF-WS"}}, cfAddrs(st)...)
@@ -450,44 +507,16 @@ dns:
     - https://1.12.12.12/dns-query
 `
 
-// 分组：名字、默认第一项
-var clashGroups = []struct{ name, first string }{
-	{"AI", "节点选择"},
-	{"Telegram", "节点选择"},
-	{"YouTube", "节点选择"},
-	{"流媒体", "节点选择"},
-	{"谷歌", "节点选择"},
-	{"微软", "节点选择"},
-	{"苹果", "DIRECT"},
-	{"漏网之鱼", "节点选择"},
-}
-
-const clashRules = `rules:
-  - GEOSITE,private,DIRECT
-  - GEOIP,private,DIRECT,no-resolve
-  - GEOSITE,category-ads-all,广告拦截
-  - GEOSITE,category-ai-!cn,AI
-  - GEOSITE,telegram,Telegram
-  - GEOIP,telegram,Telegram,no-resolve
-  - GEOSITE,youtube,YouTube
-  - GEOSITE,netflix,流媒体
-  - GEOSITE,disney,流媒体
-  - GEOSITE,hbo,流媒体
-  - GEOSITE,primevideo,流媒体
-  - GEOSITE,spotify,流媒体
-  - GEOIP,netflix,流媒体,no-resolve
-  - GEOSITE,google,谷歌
-  - GEOIP,google,谷歌,no-resolve
-  - GEOSITE,microsoft@cn,DIRECT
-  - GEOSITE,microsoft,微软
-  - GEOSITE,apple,苹果
-  - GEOSITE,geolocation-!cn,节点选择
-  - GEOSITE,cn,DIRECT
-  - GEOIP,CN,DIRECT
-  - MATCH,漏网之鱼
-`
-
-func subClash(st *State) string {
+func subClash(st *State, path string) (string, error) {
+	rules, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		rules = defaultClashRules
+	} else if err != nil {
+		return "", err
+	}
+	if len(strings.TrimSpace(string(rules))) == 0 {
+		return "", fmt.Errorf("%s 为空，请填写 Clash 分组和规则", path)
+	}
 	ns := buildNodes(st)
 	var b strings.Builder
 	b.WriteString(clashHead)
@@ -495,19 +524,9 @@ func subClash(st *State) string {
 	for _, n := range ns {
 		b.WriteString(n.clash)
 	}
-	b.WriteString("\nproxy-groups:\n")
-	b.WriteString("  - name: 节点选择\n    type: select\n    proxies: [自动选择, DIRECT]\n    include-all-proxies: true\n")
-	b.WriteString("  - name: 自动选择\n    type: url-test\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n    include-all-proxies: true\n")
-	for _, g := range clashGroups {
-		opts := []string{"节点选择", "自动选择", "DIRECT"}
-		if g.first == "DIRECT" {
-			opts = []string{"DIRECT", "节点选择", "自动选择"}
-		}
-		fmt.Fprintf(&b, "  - name: %s\n    type: select\n    proxies: [%s]\n    include-all-proxies: true\n", g.name, strings.Join(opts, ", "))
-	}
-	b.WriteString("  - name: 广告拦截\n    type: select\n    proxies: [REJECT, DIRECT]\n\n")
-	b.WriteString(clashRules)
-	return b.String()
+	b.WriteString("\n")
+	b.Write(rules)
+	return b.String(), nil
 }
 
 func subBase(st *State) string {

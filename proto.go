@@ -103,7 +103,6 @@ func cfPickZone(st *State, c *CF) {
 		die("已取消")
 	}
 	st.Zone = &Zone{ID: zs[i].ID, Name: zs[i].Name, NS: zs[i].NS}
-	st.save()
 	ok("域名: %s", st.Zone.Name)
 }
 
@@ -147,26 +146,57 @@ func cfPickHostUnder(st *State, c *CF, hint, parent string) (string, []DNSRecord
 	}
 }
 
-func dnsSet(st *State, c *CF, host string, proxied bool) string {
-	id, err := dnsPut(st, c, host, proxied)
+func dnsSet(st *State, c *CF, host string, proxied bool, backup []DNSRecord) string {
+	id, err := dnsPut(st, c, host, proxied, backup)
 	if err != nil {
 		die("添加解析失败: %v", err)
 	}
 	return id
 }
 
-// 同名的解析先删掉再加自己的；原来有的已经在选子域名时备份了
-func dnsPut(st *State, c *CF, host string, proxied bool) (string, error) {
-	if rs, err := c.DNSList(st.Zone.ID, host); err == nil {
-		for _, r := range rs {
-			c.DNSDelete(st.Zone.ID, r.ID)
-		}
-	}
+func (st *State) addressRecord(host string, proxied bool) DNSRecord {
 	rec := DNSRecord{Type: "A", Name: host, Content: st.IP4, Proxied: proxied, TTL: 1, Comment: "dun"}
 	if st.IP4 == "" {
 		rec.Type, rec.Content = "AAAA", st.IP6
 	}
-	return c.DNSCreate(st.Zone.ID, rec)
+	return rec
+}
+
+// 只覆盖已确认并备份的记录。用户选择域名后，解析可能又发生变化。
+func dnsPut(st *State, c *CF, host string, proxied bool, backup []DNSRecord) (string, error) {
+	zid := st.Zone.ID
+	records, err := c.DNSList(zid, host)
+	if err != nil {
+		return "", err
+	}
+	confirmed := map[DNSRecord]int{}
+	for _, r := range backup {
+		confirmed[r]++
+	}
+	if len(records) != len(backup) {
+		return "", fmt.Errorf("%s 的解析已变化，请重新选择", host)
+	}
+	for _, r := range records {
+		if confirmed[r.DNSRecord] == 0 {
+			return "", fmt.Errorf("%s 的解析已变化，请重新选择", host)
+		}
+		confirmed[r.DNSRecord]--
+	}
+	var undo rollback
+	for _, r := range records {
+		if err = c.DNSDelete(zid, r.ID); err != nil {
+			return "", undo.undo(err)
+		}
+		undo = append(undo, func() error { _, err := c.DNSCreate(zid, r.DNSRecord); return err })
+	}
+	id, err := c.DNSCreate(zid, st.addressRecord(host, proxied))
+	if err == nil && id == "" {
+		err = fmt.Errorf("%s 创建解析未返回记录 ID", host)
+	}
+	if err != nil {
+		return "", undo.undo(err)
+	}
+	return id, nil
 }
 
 // 删掉自己那条解析，再把原来被覆盖的放回去；那条已经不在了也算删掉
@@ -175,14 +205,18 @@ func dnsDrop(st *State, c *CF, host, id string, backup []DNSRecord) error {
 		warn("没有 CF 凭据，%s 的解析请自己去 CF 后台删", host)
 		return errors.New("没有 CF 凭据")
 	}
-	if id != "" {
-		var apiErr *cfAPIError
-		if err := c.DNSDelete(st.Zone.ID, id); err != nil && !(errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound) {
-			return err
-		}
+	// 旧版安装中途失败可能留下空 ID，此时没有已确认接管的解析。
+	if id == "" {
+		return nil
+	}
+	var apiErr *cfAPIError
+	if err := c.DNSDelete(st.Zone.ID, id); err != nil && !(errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound) {
+		return err
 	}
 	for _, r := range backup {
-		if _, err := c.DNSCreate(st.Zone.ID, r); err == nil {
+		if _, err := c.DNSCreate(st.Zone.ID, r); err != nil {
+			return fmt.Errorf("还原 %s 的 %s 记录失败：%w", host, r.Type, err)
+		} else {
 			info("已还原 %s 原有的 %s 解析", host, r.Type)
 		}
 	}
@@ -190,27 +224,44 @@ func dnsDrop(st *State, c *CF, host, id string, backup []DNSRecord) error {
 }
 
 func wsRules(st *State, c *CF) {
-	if err := wsRulesPut(st, c); err != nil {
-		die("%v。补好权限后用菜单 10 重新应用 WS 端口", err)
+	var undo rollback
+	if err := wsRulesPut(st, c, &undo); err != nil {
+		die("%v。补好权限后用菜单 10 重新应用 WS 端口", undo.undo(err))
 	}
+	enableWebSockets(c, st.Zone.ID)
 }
 
-func wsRulesPut(st *State, c *CF) error {
+func prepareWS(st *State, c *CF, undo *rollback) error {
+	w := st.WS
+	id, err := dnsPut(st, c, w.Host, true, w.Backup)
+	if err != nil {
+		return fmt.Errorf("添加解析 %s 失败：%w", w.Host, err)
+	}
+	w.RecordID = id
+	*undo = append(*undo, func() error { return dnsDrop(st, c, w.Host, id, w.Backup) })
+	return wsRulesPut(st, c, undo)
+}
+
+func wsRulesPut(st *State, c *CF, undo *rollback) error {
 	host, zid := st.WS.Host, st.Zone.ID
 	expr := fmt.Sprintf(`(http.host eq "%s")`, host)
 	if err := c.RuleUpsert(zid, "http_request_origin", rulePrefix+host, map[string]any{
 		"expression": expr, "action": "route",
 		"action_parameters": map[string]any{"origin": map[string]any{"port": st.WS.PubPort}},
-	}); err != nil {
+	}, undo); err != nil {
 		return fmt.Errorf("写回源规则失败，使用 Token 时请检查 Origin Rules 的 Edit 权限：%v", err)
 	}
 	// 只对这个子域名改 SSL 和安全级别，整个域名的设置不动
 	if err := c.RuleUpsert(zid, "http_config_settings", rulePrefix+host, map[string]any{
 		"expression": expr, "action": "set_config",
 		"action_parameters": map[string]any{"ssl": "flexible", "security_level": "essentially_off", "bic": false},
-	}); err != nil {
+	}, undo); err != nil {
 		return fmt.Errorf("写配置规则失败，使用 Token 时请检查 Config Rules 的 Edit 权限：%v", err)
 	}
+	return nil
+}
+
+func enableWebSockets(c *CF, zid string) {
 	setting := c.Setting(zid, "websockets")
 	if c.Token != "" && setting == "" {
 		info("请在 Cloudflare 域名的「网络」页面确认 WebSockets 已开启")
@@ -221,7 +272,6 @@ func wsRulesPut(st *State, c *CF) error {
 			warn("请在 Cloudflare 域名的「网络」页面手动开启 WebSockets")
 		}
 	}
-	return nil
 }
 
 // 偷自己、AnyTLS、Hysteria2 共用一个只解析、不走 CF 代理的子域名。
@@ -229,7 +279,7 @@ func wsRulesPut(st *State, c *CF) error {
 func pickTLSHost(st *State, c *CF) *TLSHost {
 	mid := randLabel(5) + "." + st.Zone.Name
 	host, bk := cfPickHostUnder(st, c, "节点域名", mid)
-	id := dnsSet(st, c, host, false)
+	id := dnsSet(st, c, host, false, bk)
 	ok("解析 %s → %s（仅 DNS）", host, st.srvAddr())
 	return &TLSHost{Host: host, CertName: "*." + mid, RecordID: id, Backup: bk}
 }
@@ -269,18 +319,27 @@ func changeNodeHost(st *State) {
 	c := cfLogin()
 	old := *st.TLS
 	info("现在的节点域名：%s，证书：%s", old.Host, certLabel(st))
+	oldSub := subBase(st)
 	fresh := pickTLSHost(st, c)
-	st.TLS = fresh
+	next := *st
+	next.TLS = fresh
 	info("申请证书 %s", fresh.CertName)
-	if err := issueCert(st, c); err != nil {
-		c.DNSDelete(st.Zone.ID, fresh.RecordID)
-		st.TLS = &old
-		st.save()
-		die("证书申请失败，没换：%v", err)
+	chain, key, err := obtainCert(&next, c)
+	if err == nil {
+		err = applyConfig(&next, func() error { return saveCert(chain, key) })
 	}
-	applyAll(st)
-	dnsDrop(st, c, old.Host, old.RecordID, old.Backup)
-	ok("节点域名已换成 %s，旧的解析删了；订阅会自动更新，单独导入的链接要重新导入", fresh.Host)
+	if err != nil {
+		cleanup := dnsDrop(st, c, fresh.Host, fresh.RecordID, fresh.Backup)
+		die("域名切换失败：%v", errors.Join(err, cleanup))
+	}
+	*st = next
+	if err := dnsDrop(st, c, old.Host, old.RecordID, old.Backup); err != nil {
+		warn("旧解析 %s 清理失败：%v", old.Host, err)
+	}
+	ok("节点域名已换成 %s，单独导入的链接要重新导入", fresh.Host)
+	if !subMoved(st, oldSub) && oldSub != "" {
+		info("请刷新原订阅")
+	}
 }
 
 func tlsHostRelease(st *State) {
@@ -358,24 +417,33 @@ func installWS(st *State) {
 	port := askPort(st, "WS 监听端口（CF 回源到这个端口）", randPort(st), "ws")
 	pub := askPubPort(st, port)
 	c := cfLogin()
-	cfPickZone(st, c)
+	next := *st
+	cfPickZone(&next, c)
 	fmt.Fprintln(os.Stderr)
 	if c.Token != "" {
-		if err := c.checkWSRules(st.Zone.ID); err != nil {
+		if err := c.checkWSRules(next.Zone.ID); err != nil {
 			die("%v", err)
 		}
 	}
 	info("CF WS 单独用一个子域名，会开 CF 代理（橙云）")
-	host, bk := cfPickHost(st, c, "WS 域名")
-	ensureToken(st)
-	st.WS = &WS{Host: host, Port: port, PubPort: pub, Inner: randPort(st, port), UUID: newUUID(),
+	host, bk := cfPickHost(&next, c, "WS 域名")
+	ensureToken(&next)
+	next.WS = &WS{Host: host, Port: port, PubPort: pub, Inner: randPort(st, port), UUID: newUUID(),
 		Path: "/" + randLabel(10), Backup: bk}
+	if err := tryConfig(&next); err != nil {
+		die("WS 配置检查失败：%v", err)
+	}
+	var undo rollback
+	if err := prepareWS(&next, c, &undo); err != nil {
+		die("WS 安装失败：%v", undo.undo(err))
+	}
+	if err := applyConfig(&next, nil); err != nil {
+		die("WS 安装失败：%v", undo.undo(err))
+	}
+	*st = next
 	fwOpen(port)
-	applyAll(st)
-	st.WS.RecordID = dnsSet(st, c, host, true)
-	st.save()
+	enableWebSockets(c, st.Zone.ID)
 	ok("解析 %s → %s（CF 代理）", host, st.srvAddr())
-	wsRules(st, c)
 	ok("CF 回源规则：%s → 端口 %d，SSL 只对这个子域名用 Flexible", host, pub)
 	if n, err := refreshWetest(st); err != nil {
 		warn("优选 IP 拉取失败，先只用内置优选域名：%v", err)

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -91,7 +92,7 @@ type exitInfo struct {
 func (e exitInfo) String() string {
 	s := fmt.Sprintf("出口 %s", e.IP)
 	if e.Loc != "" {
-		s += "（" + e.Loc + "）"
+		s += "（Cloudflare 地区 " + e.Loc + "）"
 	}
 	if e.Warp == "on" || e.Warp == "plus" {
 		s += " WARP"
@@ -100,8 +101,29 @@ func (e exitInfo) String() string {
 }
 
 func traceVia(px *url.URL, target string, timeout time.Duration) (exitInfo, error) {
-	tr := &http.Transport{Proxy: http.ProxyURL(px), DisableKeepAlives: true, TLSHandshakeTimeout: timeout}
-	c := &http.Client{Transport: tr, Timeout: timeout}
+	return traceClient(probeClient(px, "tcp", timeout), target)
+}
+
+func probeClient(px *url.URL, network string, timeout time.Duration) *http.Client {
+	tr := &http.Transport{Proxy: http.ProxyURL(px), DisableKeepAlives: true}
+	if px == nil {
+		var d net.Dialer
+		tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) { return d.DialContext(ctx, network, addr) }
+	}
+	return &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func nativeNetwork(name string) string {
+	switch name {
+	case "direct:4":
+		return "tcp4"
+	case "direct:6":
+		return "tcp6"
+	}
+	return "tcp"
+}
+
+func traceClient(c *http.Client, target string) (exitInfo, error) {
 	t0 := time.Now()
 	resp, err := c.Get(target)
 	if err != nil {
@@ -125,7 +147,7 @@ func traceVia(px *url.URL, target string, timeout time.Duration) (exitInfo, erro
 			e.Warp = v
 		}
 	}
-	if e.IP == "" {
+	if resp.StatusCode != 200 || net.ParseIP(e.IP) == nil {
 		return e, fmt.Errorf("返回内容不对（HTTP %d）", resp.StatusCode)
 	}
 	return e, nil
@@ -295,21 +317,24 @@ func liveOut(st *State, o *Outbound) bool {
 }
 
 // 已经在跑的出站走正在跑的 sing-box 测：同一把 WARP 密钥两个进程同时用会互相顶掉
-func testOut(st *State, o *Outbound, tries int) (exitInfo, error) {
-	var px *url.URL
+func liveProxyURL(st *State, name string) *url.URL {
+	return &url.URL{Scheme: "http", User: url.UserPassword(testUser(name), st.TestPass), Host: hostPort("127.0.0.1", st.TestPort)}
+}
+
+func outProxy(st *State, o *Outbound) (*url.URL, func(), error) {
 	if liveOut(st, o) {
-		px = &url.URL{Scheme: "http", User: url.UserPassword(testUser(o.Name), st.TestPass),
-			Host: fmt.Sprintf("127.0.0.1:%d", st.TestPort)}
-	} else {
-		p, stop, err := tempProxy(o)
-		if err != nil {
-			return exitInfo{}, err
-		}
-		defer stop()
-		px = p
+		return liveProxyURL(st, o.Name), func() {}, nil
 	}
+	return tempProxy(o)
+}
+
+func testOut(st *State, o *Outbound, tries int) (exitInfo, error) {
+	px, stop, err := outProxy(st, o)
+	if err != nil {
+		return exitInfo{}, err
+	}
+	defer stop()
 	var e exitInfo
-	var err error
 	for i := 0; i < tries; i++ {
 		if e, err = traceVia(px, traceURL, 12*time.Second); err == nil {
 			return e, nil

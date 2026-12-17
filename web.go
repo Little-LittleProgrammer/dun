@@ -158,8 +158,14 @@ func serveSub(w http.ResponseWriter, clash bool) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("Profile-Update-Interval", "6")
 	if clash {
+		config, err := subClash(st, clashRulesPath)
+		if err != nil {
+			log.Printf("生成 Clash 订阅失败：%v", err)
+			http.Error(w, "暂时无法生成订阅", http.StatusInternalServerError)
+			return
+		}
 		h.Set("Content-Disposition", "attachment; filename*=UTF-8''dun")
-		io.WriteString(w, subClash(st))
+		io.WriteString(w, config)
 		return
 	}
 	io.WriteString(w, subV2ray(st))
@@ -167,6 +173,7 @@ func serveSub(w http.ResponseWriter, clash bool) {
 
 func serve() {
 	detectOS()
+	initRoutingFiles(baseDir)
 	st := loadState()
 	errs := make(chan error, 4)
 	if st.Reality != nil && st.TLS != nil {
@@ -198,6 +205,9 @@ func serve() {
 	}
 	go renewLoop()
 	go rulesLoop()
+	if st.activeFailover() != nil && warpOut(st) != nil {
+		go failoverLoop(st)
+	}
 	if initSys == "openrc" {
 		trimLogs() // 先截再打启动日志，这一行不会被截掉
 		go logTrimLoop()

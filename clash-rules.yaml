@@ -1,0 +1,70 @@
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies: [自动选择, DIRECT]
+    include-all-proxies: true
+  - name: 自动选择
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+    include-all-proxies: true
+  - name: AI
+    type: select
+    proxies: [节点选择, 自动选择, DIRECT]
+    include-all-proxies: true
+  - name: Telegram
+    type: select
+    proxies: [节点选择, 自动选择, DIRECT]
+    include-all-proxies: true
+  - name: YouTube
+    type: select
+    proxies: [节点选择, 自动选择, DIRECT]
+    include-all-proxies: true
+  - name: 流媒体
+    type: select
+    proxies: [节点选择, 自动选择, DIRECT]
+    include-all-proxies: true
+  - name: 谷歌
+    type: select
+    proxies: [节点选择, 自动选择, DIRECT]
+    include-all-proxies: true
+  - name: 微软
+    type: select
+    proxies: [节点选择, 自动选择, DIRECT]
+    include-all-proxies: true
+  - name: 苹果
+    type: select
+    proxies: [DIRECT, 节点选择, 自动选择]
+    include-all-proxies: true
+  - name: 漏网之鱼
+    type: select
+    proxies: [节点选择, 自动选择, DIRECT]
+    include-all-proxies: true
+  - name: 广告拦截
+    type: select
+    proxies: [REJECT, DIRECT]
+
+rules:
+  - GEOSITE,private,DIRECT
+  - GEOIP,private,DIRECT,no-resolve
+  - GEOSITE,category-ads-all,广告拦截
+  - GEOSITE,category-ai-!cn,AI
+  - GEOSITE,telegram,Telegram
+  - GEOIP,telegram,Telegram,no-resolve
+  - GEOSITE,youtube,YouTube
+  - GEOSITE,netflix,流媒体
+  - GEOSITE,disney,流媒体
+  - GEOSITE,hbo,流媒体
+  - GEOSITE,primevideo,流媒体
+  - GEOSITE,spotify,流媒体
+  - GEOIP,netflix,流媒体,no-resolve
+  - GEOSITE,google,谷歌
+  - GEOIP,google,谷歌,no-resolve
+  - GEOSITE,microsoft@cn,DIRECT
+  - GEOSITE,microsoft,微软
+  - GEOSITE,apple,苹果
+  - GEOSITE,geolocation-!cn,节点选择
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,漏网之鱼

@@ -61,32 +61,23 @@ func showLinks(st *State) {
 		qrs = append(qrs, base+"/sub")
 	}
 	base := nodeName()
-	if st.Reality != nil {
-		l := linkReality(st, base+"-Reality")
-		b.WriteString("【Reality 偷自己】直连，速度最好\n" + l + "\n\n")
-		qrs = append(qrs, l)
+	for _, n := range directNodes(st) {
+		fmt.Fprintf(&b, "【%s】\n%s\n\n", n.name, n.link)
+		qrs = append(qrs, n.link)
 	}
-	if st.AnyTLS != nil {
-		l := linkAnyTLS(st, base+"-AnyTLS")
-		b.WriteString("【AnyTLS】直连，客户端要支持 AnyTLS\n" + l + "\n\n")
-		qrs = append(qrs, l)
+	if st.Hy2 != nil {
+		if st.Hy2.HopStart > 0 {
+			b.WriteString(fmt.Sprintf("端口跳跃 %d-%d，订阅里已经带上\n", st.Hy2.HopStart, st.Hy2.HopEnd))
+		} else {
+			b.WriteString("Hysteria2 使用单端口\n")
+		}
+		b.WriteString(hy2ClientHint + "\n")
+		b.WriteString("\n")
 	}
 	if st.WS != nil {
 		l := linkWS(st, CFAddr{Addr: st.WS.Host, Port: 443, Name: base + "-CF-WS"})
 		b.WriteString("【CF WS】走 Cloudflare，IP 被墙也能用\n" + l + "\n")
 		b.WriteString(fmt.Sprintf("订阅里另外带了 %d 个优选地址的 CF WS 节点\n\n", len(cfAddrs(st))))
-		qrs = append(qrs, l)
-	}
-	if st.Hy2 != nil {
-		l := linkHy2(st, base+"-Hy2")
-		if st.Hy2.HopStart > 0 {
-			b.WriteString("【Hysteria2】UDP，gecko 混淆 + 端口跳跃，线路差的机器用\n" + l + "\n")
-			b.WriteString(fmt.Sprintf("端口跳跃 %d-%d，订阅里已经带上\n", st.Hy2.HopStart, st.Hy2.HopEnd))
-		} else {
-			b.WriteString("【Hysteria2】UDP，gecko 混淆，单端口，线路差的机器用\n" + l + "\n")
-		}
-		b.WriteString(hy2ClientHint + "\n")
-		b.WriteString("\n")
 		qrs = append(qrs, l)
 	}
 
@@ -116,7 +107,12 @@ func showMihomo(st *State) {
 	if base := subBase(st); base != "" {
 		info("Clash 客户端直接导入订阅更省事：%s/clash", base)
 	}
-	fmt.Print(subClash(st))
+	config, err := subClash(st, clashRulesPath)
+	if err != nil {
+		warn("生成 Clash 订阅失败：%v", err)
+		return
+	}
+	fmt.Print(config)
 }
 
 func changePort(st *State) {
@@ -301,9 +297,21 @@ func disguiseMenu(st *State) {
 	ok("伪装站已切换")
 }
 
+func resetSubscription(st *State) {
+	st.Token = randLabel(16)
+	applyAll(st)
+	showLinks(st)
+}
+
 func cfipMenu(st *State) {
 	if st.WS == nil {
-		warn("优选地址是给 CF WS 用的，先装 CF WS")
+		if subBase(st) != "" {
+			if confirm("重置订阅地址？旧订阅将失效", false) {
+				resetSubscription(st)
+			}
+		} else {
+			warn("需要先安装 Reality 或 CF WS")
+		}
 		return
 	}
 	for {
@@ -378,31 +386,9 @@ func cfipMenu(st *State) {
 			st.save()
 			refreshWetest(st)
 		case 7:
-			st.Token = randLabel(16)
-			applyAll(st)
-			ok("新订阅地址：%s/sub", subBase(st))
+			resetSubscription(st)
 		}
 	}
-}
-
-func syncIP(st *State) {
-	o4, o6 := st.IP4, st.IP6
-	detectIP(st)
-	info("公网 IP：%s %s", st.IP4, st.IP6)
-	if o4 == st.IP4 && o6 == st.IP6 && !confirm("IP 没变，还要重写解析？", false) {
-		return
-	}
-	c := cfLogin()
-	if st.TLS != nil {
-		st.TLS.RecordID = dnsSet(st, c, st.TLS.Host, false)
-		ok("%s 已指向新 IP", st.TLS.Host)
-	}
-	if st.WS != nil {
-		st.WS.RecordID = dnsSet(st, c, st.WS.Host, true)
-		ok("%s 已指向新 IP", st.WS.Host)
-	}
-	st.save()
-	showLinks(st)
 }
 
 func updateCore(st *State) {
@@ -452,7 +438,10 @@ func updateSelf() {
 		return
 	}
 	os.Rename(selfPath+".new", selfPath)
-	runTTY(selfPath, "apply")
+	managementLock.Close()
+	if err := runTTY(selfPath, "apply"); err != nil {
+		die("新版本应用配置失败：%v", err)
+	}
 	ok("dun 已更新到 %s，重新输入 dun 打开", latest)
 	os.Exit(0)
 }
@@ -479,6 +468,10 @@ func uninstallAll(st *State) {
 	for _, o := range st.Outbounds {
 		warpUnregister(o)
 	}
+	removeLocal()
+}
+
+func removeLocal() {
 	for _, s := range []string{svcBox, svcWeb} {
 		svcDisable(s)
 		os.Remove("/etc/systemd/system/" + s + ".service")
@@ -488,10 +481,11 @@ func uninstallAll(st *State) {
 	if initSys == "systemd" {
 		run("systemctl", "daemon-reload")
 	}
+	hopClear()
 	fwCleanup()
 	os.RemoveAll(baseDir)
 	os.Remove(selfPath)
-	ok("已全部卸载，BBR 设置保留")
+	ok("本地卸载完成，BBR 设置保留")
 	os.Exit(0)
 }
 
@@ -538,7 +532,7 @@ func statusLine(st *State) {
 		}
 		fmt.Printf("  伪装站: %s\n", d)
 	}
-	if len(st.Outbounds) > 0 || len(st.Rules) > 0 {
+	if len(st.Outbounds) > 0 || len(st.Rules) > 0 || st.Final != "" {
 		var ns []string
 		for i, o := range st.Outbounds {
 			if i == 3 {
@@ -582,7 +576,8 @@ func menu(st *State) {
  19. 更新 dun
  20. 全部卸载
 ────────────────────────────────────────────
- 21. 出站分流：WARP、落地代理
+ 21. 出站分流：原生双栈、WARP、落地代理
+ 22. 订阅节点地址：自动 / IPv4 / IPv6 / 双栈
   0. 退出
 `)
 		switch ask("请选择", "") {
@@ -624,7 +619,9 @@ func menu(st *State) {
 		case "15":
 			enableBBR()
 		case "16":
-			syncIP(st)
+			if err := syncIP(st); err != nil {
+				warn("%v", err)
+			}
 		case "17":
 			changeNodeHost(st)
 			showLinks(st)
@@ -637,6 +634,13 @@ func menu(st *State) {
 		case "21":
 			routeMenu(st)
 			continue
+		case "22":
+			info("当前地址模式 %s", first(st.NodeMode, "auto"))
+			if i := choose([]string{"自动（原有方式）", "IPv4", "IPv6", "双栈"}, 1); i >= 0 {
+				if err := setNodeMode(st, []string{"auto", "ipv4", "ipv6", "dual"}[i]); err != nil {
+					warn("%v", err)
+				}
+			}
 		case "0", "q":
 			return
 		default:

@@ -1,0 +1,12 @@
+[
+  {"key": "ai", "label": "AI：ChatGPT、Claude、Gemini 等", "items": "geosite:category-ai-!cn,apis.google.com,colab,developerprofiles"},
+  {"key": "google", "label": "Google 服务", "items": "geosite:google"},
+  {"key": "youtube", "label": "YouTube", "items": "geosite:youtube"},
+  {"key": "stream", "label": "流媒体：Netflix、Disney+、HBO、Prime Video、Hulu", "items": "geosite:netflix,geosite:disney,geosite:hbo,geosite:primevideo,geosite:hulu"},
+  {"key": "tiktok", "label": "TikTok", "items": "geosite:tiktok"},
+  {"key": "telegram", "label": "Telegram", "items": "geosite:telegram,geoip:telegram"},
+  {"key": "cn", "label": "国内网站和 IP：一般配「拦截」，免得节点被拿去回国", "items": "geosite:cn,geoip:cn"},
+  {"key": "ads", "label": "广告和跟踪：一般配「拦截」", "items": "geosite:category-ads-all"},
+  {"key": "ipv4", "label": "IPv4 流量：纯 IPv6 机器配 WARP，就能上只有 IPv4 的网站", "items": "ipv4"},
+  {"key": "ipv6", "label": "IPv6 流量：纯 IPv4 机器配 WARP，就能上只有 IPv6 的网站", "items": "ipv6"}
+]

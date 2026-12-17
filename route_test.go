@@ -72,20 +72,12 @@ func TestParseItemsForms(t *testing.T) {
 	}
 }
 
-func TestPresetsParse(t *testing.T) {
-	for _, p := range presets {
-		if _, _, err := parseItems(p.items); err != nil {
-			t.Errorf("预设 %s: %v", p.key, err)
-		}
-	}
-}
-
 func TestRouteRules(t *testing.T) {
 	st := &State{IP4: "1.2.3.4", Outbounds: []*Outbound{{Name: "warp", Endpoint: true, Config: map[string]any{"type": "wireguard"}}}}
 	st.Rules = []*Rule{
 		{Out: "warp", Items: []string{"geosite:openai", "claude.ai", "tiktok"}},
 		{Out: "block", Items: []string{"geosite:cn", "geoip:cn"}},
-		{Out: "gone", Items: []string{"x.com"}}, // 出站被删了，跳过
+		{Out: "gone", Items: []string{"x.com", "geosite:missing", "geoip:missing"}}, // 出站被删了，跳过
 		{Out: "warp", Items: []string{"ipv4"}},
 	}
 	rules, sets := routeRules(st)
@@ -93,15 +85,21 @@ func TestRouteRules(t *testing.T) {
 	s := string(b)
 	for _, want := range []string{
 		`{"domain_keyword":["tiktok"],"domain_suffix":["claude.ai"],"outbound":"warp","rule_set":["geosite-openai"]}`,
-		`{"action":"reject","rule_set":["geosite-cn","geoip-cn"]}`,
+		`{"action":"reject","rule_set":["geosite-cn"]}`,
+		`{"action":"reject","rule_set":["geoip-cn"]}`,
 		`{"action":"resolve","strategy":"prefer_ipv6"}`,
 		`{"action":"reject","ip_is_private":true}`,
-		`{"action":"reject","rule_set":["geoip-cn"]}`,
 		`{"invert":true,"ip_cidr":["::/0"],"outbound":"warp"}`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("缺 %s\n%s", want, s)
 		}
+	}
+	if strings.Index(s, "geosite-cn") > strings.Index(s, "resolve") {
+		t.Fatal("混合规则应先匹配域名")
+	}
+	if strings.Index(s, `"action":"resolve"`) > strings.Index(s, `"geoip-cn"`) {
+		t.Fatal("匹配 geoip 前应完成解析")
 	}
 	if strings.Contains(s, "x.com") {
 		t.Error("出站不存在的规则应该跳过")
@@ -165,5 +163,36 @@ func TestConfigWithRoute(t *testing.T) {
 func TestLev(t *testing.T) {
 	if lev("geostie", "geosite") != 1 || lev("goeip", "geoip") != 1 || lev("geosite", "geosite") != 0 || lev("geoip", "geosite") <= 2 {
 		t.Fatal(lev("geostie", "geosite"), lev("geoip", "geosite"))
+	}
+}
+
+func TestStrictIPRouteAfterResolve(t *testing.T) {
+	for _, kind := range []string{"192.0.2.0/24", "geoip:example"} {
+		st := &State{IP4: "192.0.2.1", Rules: []*Rule{
+			{Items: []string{kind}, Out: "direct:6", Pin: true},
+			{Items: []string{"later.test"}, Out: "block"},
+		}}
+		rules, _ := routeRules(st)
+		found := false
+		for i, raw := range rules {
+			if raw.(condition)["strategy"] != "ipv6_only" {
+				continue
+			}
+			found = true
+			if i+2 >= len(rules) || rules[i+1].(condition)["ip_is_private"] != true || js(rules[i+2]) != js(terminal(familyOnly(6), "direct")) {
+				t.Fatalf("重解析后必须直接选中目标地址族，不能复判旧地址：%s", js(rules))
+			}
+		}
+		if !found {
+			t.Fatal(js(rules))
+		}
+	}
+}
+
+func TestMissingPinnedSet(t *testing.T) {
+	st := &State{Rules: []*Rule{{Out: "gone", Pin: true, Items: []string{"geosite:needed"}}}}
+	rules, sets := routeRules(st)
+	if len(sets) != 1 || len(rules) != 1 || rules[0].(condition)["action"] != "reject" {
+		t.Fatal(rules, sets)
 	}
 }

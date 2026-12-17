@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -36,7 +37,7 @@ func (it ruleItem) String() string {
 		}
 		return "domain:" + it.val
 	case "keyword":
-		if strings.Contains(it.val, ".") {
+		if strings.ContainsAny(it.val, ".:") || clashWords[it.val] || it.val == "ipv4" || it.val == "ipv6" {
 			return "keyword:" + it.val
 		}
 		return it.val
@@ -218,32 +219,6 @@ func itemStrings(its []ruleItem) []string {
 	return r
 }
 
-// ── 预设 ─────────────────────────────────────────────
-
-type preset struct{ key, label, items string }
-
-var presets = []preset{
-	{"ai", "AI：ChatGPT、Claude、Gemini 等", "geosite:category-ai-!cn,apis.google.com,colab,developerprofiles"},
-	{"google", "Google：解决人机验证和送中", "geosite:google"},
-	{"youtube", "YouTube", "geosite:youtube"},
-	{"stream", "流媒体：Netflix、Disney+、HBO、Prime Video、Hulu", "geosite:netflix,geosite:disney,geosite:hbo,geosite:primevideo,geosite:hulu"},
-	{"tiktok", "TikTok", "geosite:tiktok"},
-	{"telegram", "Telegram", "geosite:telegram,geoip:telegram"},
-	{"cn", "国内网站和 IP：一般配「拦截」，免得节点被拿去回国", "geosite:cn,geoip:cn"},
-	{"ads", "广告和跟踪：一般配「拦截」", "geosite:category-ads-all"},
-	{"ipv4", "IPv4 流量：纯 IPv6 机器配 WARP，就能上只有 IPv4 的网站", "ipv4"},
-	{"ipv6", "IPv6 流量：纯 IPv4 机器配 WARP，就能上只有 IPv6 的网站", "ipv6"},
-}
-
-func presetByKey(k string) *preset {
-	for i := range presets {
-		if presets[i].key == strings.ToLower(k) {
-			return &presets[i]
-		}
-	}
-	return nil
-}
-
 // ── 编译成 sing-box 的路由 ─────────────────────────────
 
 type matcher struct {
@@ -288,129 +263,231 @@ func findOut(st *State, name string) *Outbound {
 	return nil
 }
 
-// 规则指向的出站；被删掉的出站返回 nil
-func ruleTarget(st *State, out string) map[string]any {
-	switch out {
-	case "direct":
-		return map[string]any{"outbound": "direct"}
-	case "block":
-		return map[string]any{"action": "reject"}
-	}
-	if findOut(st, out) != nil {
-		return map[string]any{"outbound": out}
-	}
-	return nil
+// 冒号是用户出站名不允许使用的字符，避免老配置中的同名代理被当成内置策略。
+var nativeTargets = []string{"direct:4", "direct:6", "prefer:4", "prefer:6"}
+var nativeStrategy = map[string]string{
+	"direct:4": "ipv4_only", "direct:6": "ipv6_only", "prefer:4": "prefer_ipv4", "prefer:6": "prefer_ipv6",
 }
 
-func withTarget(r, t map[string]any) map[string]any {
-	for k, v := range t {
-		r[k] = v
+func validTarget(st *State, name string) bool {
+	return name == "direct" || nativeStrategy[name] != "" || findOut(st, name) != nil
+}
+
+func finalOut(st *State) string {
+	if st.Final != "" && validTarget(st, st.Final) {
+		return st.Final
+	}
+	return "direct"
+}
+
+func routeTag(name string) string {
+	if nativeStrategy[name] != "" {
+		return "direct"
+	}
+	return name
+}
+
+func (m matcher) conditions() map[string]any {
+	r := map[string]any{}
+	var sets []string
+	for k, v := range map[string][]string{"domain": m.domain, "domain_suffix": m.suffix, "domain_keyword": m.keyword, "domain_regex": m.regex} {
+		if len(v) > 0 {
+			r[k] = v
+		}
+	}
+	for _, s := range m.sites {
+		sets = append(sets, "geosite-"+s)
+	}
+	if len(m.cidr) > 0 {
+		r["ip_cidr"] = m.cidr
+	}
+	for _, s := range m.ips {
+		sets = append(sets, "geoip-"+s)
+	}
+	if len(sets) > 0 {
+		r["rule_set"] = sets
 	}
 	return r
 }
 
-// 先按域名匹配；有 IP 类规则时再解析一次域名，按 IP 匹配
-func routeRules(st *State) (rules []any, sets []any) {
-	type cr struct {
-		m matcher
-		t map[string]any
+type condition = map[string]any
+
+func matchAnd(match, extra condition) condition {
+	if len(match) == 0 {
+		return maps.Clone(extra)
 	}
-	var crs []cr
-	usedSet := map[string]bool{}
-	var setTags []string
-	needResolve, wantV4, wantV6 := false, false, false
+	if match["invert"] == true || match["type"] == "logical" || extra["invert"] == true || extra["type"] == "logical" {
+		return condition{"type": "logical", "mode": "and", "rules": []any{match, extra}}
+	}
+	result := maps.Clone(match)
+	maps.Copy(result, extra)
+	return result
+}
+
+func effectiveTarget(st *State, r *Rule) string {
+	if r.Out == "block" || validTarget(st, r.Out) {
+		return r.Out
+	}
+	if r.Pin {
+		return "block"
+	}
+	return ""
+}
+
+func (m matcher) needsIP() bool {
+	return len(m.ips)+len(m.cidr) > 0 || m.v4 || m.v6
+}
+
+type routeStep struct {
+	match condition
+	out   string
+	byIP  bool
+}
+
+func familyOnly(version int) condition {
+	other := "::/0"
+	if version == 6 {
+		other = "0.0.0.0/0"
+	}
+	return condition{"ip_cidr": []string{other}, "invert": true}
+}
+
+func oppositeFamily(version int) int {
+	if version == 4 {
+		return 6
+	}
+	return 4
+}
+
+func strictFamily(name string) int {
+	switch name {
+	case "direct:4":
+		return 4
+	case "direct:6":
+		return 6
+	}
+	return 0
+}
+
+func terminal(match condition, name string) condition {
+	rule := maps.Clone(match)
+	if name == "block" {
+		rule["action"] = "reject"
+	} else {
+		rule["outbound"] = routeTag(name)
+	}
+	return rule
+}
+
+func resolveRules(match condition, strategy string) []any {
+	resolve := maps.Clone(match)
+	resolve["action"], resolve["strategy"] = "resolve", strategy
+	return []any{resolve, condition{"ip_is_private": true, "action": "reject"}}
+}
+
+// 已解析的单栈请求（含字面 IP）可直接决定出口。强制另一族时拒绝。
+func singleStackRules(steps []routeStep) []any {
+	single := condition{"type": "logical", "mode": "or", "rules": []any{familyOnly(4), familyOnly(6)}}
+	var rules []any
+	for _, step := range steps {
+		if version := strictFamily(step.out); version != 0 {
+			rules = append(rules, terminal(matchAnd(step.match, familyOnly(oppositeFamily(version))), "block"))
+		}
+		rules = append(rules, terminal(matchAnd(step.match, single), step.out))
+	}
+	return rules
+}
+
+func routeSteps(st *State) ([]routeStep, string) {
+	var steps []routeStep
+	f := st.activeFailover()
+	emit := func(match condition, out string, pin, byIP bool) {
+		if f != nil && !pin && out == f.Primary {
+			steps = append(steps, routeStep{matchAnd(match, condition{"clash_mode": "backup"}), f.Backup, byIP})
+		}
+		steps = append(steps, routeStep{match, out, byIP})
+	}
+	wantV4, wantV6 := false, false
 	for _, r := range st.Rules {
-		t := ruleTarget(st, r.Out)
-		if t == nil {
+		out := effectiveTarget(st, r)
+		if out == "" {
 			continue
 		}
 		m := compileRule(r)
-		crs = append(crs, cr{m, t})
-		for _, s := range m.sites {
-			if tag := "geosite-" + s; !usedSet[tag] {
-				usedSet[tag] = true
-				setTags = append(setTags, tag)
-			}
+		// 同一条规则里的域名和 IP 是或关系。域名已命中时，无需为 IP 部分查 DNS。
+		domains := m
+		domains.cidr, domains.ips = nil, nil
+		if match := domains.conditions(); len(match) > 0 {
+			emit(match, out, r.Pin, false)
 		}
-		for _, s := range m.ips {
-			if tag := "geoip-" + s; !usedSet[tag] {
-				usedSet[tag] = true
-				setTags = append(setTags, tag)
-			}
+		if len(m.cidr)+len(m.ips) > 0 {
+			emit(matcher{cidr: m.cidr, ips: m.ips}.conditions(), out, r.Pin, true)
 		}
-		if len(m.cidr) > 0 || len(m.ips) > 0 || m.v4 || m.v6 {
-			needResolve = true
+		if m.v4 {
+			wantV4 = true
+			emit(familyOnly(4), out, r.Pin, true)
 		}
-		wantV4 = wantV4 || m.v4
-		wantV6 = wantV6 || m.v6
-	}
-	for _, c := range crs {
-		r := map[string]any{}
-		for k, v := range map[string][]string{"domain": c.m.domain, "domain_suffix": c.m.suffix,
-			"domain_keyword": c.m.keyword, "domain_regex": c.m.regex, "ip_cidr": c.m.cidr} {
-			if len(v) > 0 {
-				r[k] = v
-			}
-		}
-		var rs []string
-		for _, s := range c.m.sites {
-			rs = append(rs, "geosite-"+s)
-		}
-		for _, s := range c.m.ips {
-			rs = append(rs, "geoip-"+s)
-		}
-		if len(rs) > 0 {
-			r["rule_set"] = rs
-		}
-		if len(r) > 0 {
-			rules = append(rules, withTarget(r, c.t))
+		if m.v6 {
+			wantV6 = true
+			emit(familyOnly(6), out, r.Pin, true)
 		}
 	}
-	if needResolve {
-		strategy := "prefer_ipv4"
-		if wantV4 || (st.IP4 == "" && !wantV6) {
-			strategy = "prefer_ipv6"
-		}
-		rules = append(rules, map[string]any{"action": "resolve", "strategy": strategy},
-			map[string]any{"ip_is_private": true, "action": "reject"})
-		for _, c := range crs {
-			r := map[string]any{}
-			if len(c.m.cidr) > 0 {
-				r["ip_cidr"] = c.m.cidr
-			}
-			var rs []string
-			for _, s := range c.m.ips {
-				rs = append(rs, "geoip-"+s)
-			}
-			if len(rs) > 0 {
-				r["rule_set"] = rs
-			}
-			if len(r) > 0 {
-				rules = append(rules, withTarget(r, c.t))
-			}
-		}
-		// 目标一个 IPv6 地址都没有 = 只有 IPv4
-		for _, c := range crs {
-			if c.m.v4 {
-				rules = append(rules, withTarget(map[string]any{"ip_cidr": []string{"::/0"}, "invert": true}, c.t))
-			}
-			if c.m.v6 {
-				rules = append(rules, withTarget(map[string]any{"ip_cidr": []string{"0.0.0.0/0"}, "invert": true}, c.t))
-			}
-		}
+	strategy := "prefer_ipv4"
+	if wantV4 || st.IP4 == "" && !wantV6 {
+		strategy = "prefer_ipv6"
 	}
-	for _, tag := range setTags {
-		kind, name, _ := strings.Cut(tag, "-")
-		sets = append(sets, map[string]any{"type": "local", "tag": tag, "format": "binary", "path": ruleFile(kind, name)})
-	}
-	return rules, sets
+	final := finalOut(st)
+	emit(condition{}, final, false, false)
+	return steps, strategy
 }
 
-func finalOut(st *State) string {
-	if st.Final != "" && findOut(st, st.Final) != nil {
-		return st.Final
+func routeRules(st *State) (rules []any, sets []any) {
+	for _, s := range usedSets(st) {
+		sets = append(sets, condition{"type": "local", "tag": s[0] + "-" + s[1], "format": "binary", "path": ruleFile(s[0], s[1])})
 	}
-	return "direct"
+	steps, strategy := routeSteps(st)
+	resolved := ""
+	dualOnly := false
+	for i, step := range steps {
+		match, name := step.match, step.out
+		target := nativeStrategy[name]
+		version := strictFamily(name)
+		// IP 条件前确定地址顺序。相邻同策略共用一次解析，命中后不再按原 IP 复判。
+		if step.byIP || resolved != "" && target == "" && name != "block" {
+			order := strategy
+			if target != "" && version == 0 {
+				order = target
+			}
+			if order != resolved {
+				rules = append(rules, resolveRules(condition{}, order)...)
+				resolved = order
+				dualOnly = false
+			}
+		}
+		if step.byIP && version != 0 {
+			// 先让所有单栈请求按原顺序走到终点（含 final）。剩下的都是双栈，
+			// 只有本次命中并强制解析的请求才会变成单栈，不能再用旧 IP 复判。
+			if !dualOnly {
+				rules = append(rules, singleStackRules(steps[i:])...)
+				dualOnly = true
+			}
+			rules = append(rules, resolveRules(match, target)...)
+			rules = append(rules, terminal(familyOnly(version), name))
+			continue
+		}
+		if !step.byIP && target != "" {
+			if version != 0 {
+				rules = append(rules, terminal(matchAnd(match, condition{"ip_version": oppositeFamily(version)}), "block"))
+			}
+			if target != resolved {
+				rules = append(rules, resolveRules(match, target)...)
+			}
+		}
+		if i != len(steps)-1 || target != "" || st.Failover != nil && st.Failover.Primary == name {
+			rules = append(rules, terminal(match, name))
+		}
+	}
+	return rules, sets
 }
 
 // ── 规则集文件 ───────────────────────────────────────
@@ -469,6 +546,9 @@ func usedSets(st *State) [][2]string {
 	var r [][2]string
 	seen := map[string]bool{}
 	for _, rl := range st.Rules {
+		if effectiveTarget(st, rl) == "" {
+			continue
+		}
 		m := compileRule(rl)
 		for _, s := range m.sites {
 			if !seen["geosite-"+s] {

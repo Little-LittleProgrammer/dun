@@ -92,6 +92,16 @@ func (f *fakeCF) RoundTrip(req *http.Request) (*http.Response, error) {
 		var r DNSRecord
 		json.NewDecoder(req.Body).Decode(&r)
 		return reply(200, map[string]string{"id": f.add(zid, r)})
+	case len(parts) == 3 && parts[1] == "dns_records" && req.Method == "PATCH":
+		for i, r := range f.recs[zid] {
+			if r.ID == parts[2] {
+				if err := json.NewDecoder(req.Body).Decode(&f.recs[zid][i].DNSRecord); err != nil {
+					return reply(400, nil)
+				}
+				return reply(200, f.recs[zid][i])
+			}
+		}
+		return reply(404, nil)
 	case len(parts) == 3 && parts[1] == "dns_records" && req.Method == "DELETE":
 		for i, r := range f.recs[zid] {
 			if r.ID == parts[2] {
@@ -194,7 +204,10 @@ func TestZoneCleanupOldCredGone(t *testing.T) {
 }
 
 func TestClashMicrosoft(t *testing.T) {
-	s := subClash(&State{})
+	s, err := subClash(&State{}, "clash-rules.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(s, "  - name: 微软\n    type: select\n    proxies: [节点选择, 自动选择, DIRECT]") {
 		t.Error("微软分组默认应该走代理")
 	}
@@ -204,5 +217,42 @@ func TestClashMicrosoft(t *testing.T) {
 	cn, all := strings.Index(s, "GEOSITE,microsoft@cn,DIRECT"), strings.Index(s, "GEOSITE,microsoft,微软")
 	if cn < 0 || all < 0 || cn > all {
 		t.Error("microsoft@cn 直连要排在微软分组前面")
+	}
+}
+
+func TestWSInstallRollback(t *testing.T) {
+	for _, stage := range []string{"dns-changed", "http_request_origin", "http_config_settings", "apply"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newFakeCF()
+			mockCF(t, f.RoundTrip)
+			c := &CF{Token: "ta"}
+			host := "ws.a.test"
+			old := DNSRecord{Type: "A", Name: host, Content: "192.0.2.4"}
+			f.add("za", old)
+			f.rules["za/http_request_origin"] = []map[string]any{{"description": rulePrefix + host, "enabled": false}, {"description": "other"}}
+			if stage == "dns-changed" {
+				f.add("za", DNSRecord{Type: "TXT", Name: host, Content: "keep"})
+			}
+			f.failPut = stage
+			before := f.names("za")
+			previous := js(f.rules["za/http_request_origin"])
+			next := &State{Zone: &Zone{ID: "za"}, IP4: "192.0.2.9", WS: &WS{Host: host, PubPort: 8443, Backup: []DNSRecord{old}}}
+			var undo rollback
+			err := prepareWS(next, c, &undo)
+			if (err == nil) != (stage == "apply") {
+				t.Fatal(stage, err)
+			}
+			if err := undo.undo(nil); err != nil {
+				t.Fatal(err)
+			}
+			if stage == "dns-changed" {
+				if err := dnsDrop(next, c, host, "", next.WS.Backup); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !slices.Equal(before, f.names("za")) || previous != js(f.rules["za/http_request_origin"]) || len(f.rules["za/http_config_settings"]) != 0 {
+				t.Fatal(f.names("za"), f.rules)
+			}
+		})
 	}
 }
