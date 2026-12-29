@@ -431,8 +431,13 @@ func removeWS(st *State) {
 }
 
 // UDP 端口里找一段没人用的
-func freeUDPRange(width int) (int, int) {
+func freeUDPRange(st *State, width int, avoid ...int) (int, int) {
 	busy := map[int]bool{}
+	for _, p := range avoid {
+		if p > 0 {
+			busy[p] = true
+		}
+	}
 	for _, f := range []string{"/proc/net/udp", "/proc/net/udp6"} {
 		b, _ := os.ReadFile(f)
 		for i, line := range strings.Split(string(b), "\n") {
@@ -449,7 +454,9 @@ func freeUDPRange(width int) (int, int) {
 		a := 20000 + mrand.IntN(45000-width)
 		clash := false
 		for p := a; p < a+width && !clash; p++ {
-			clash = busy[p]
+			if busy[p] || (st != nil && st.udpPortBusy(p, "hy2")) {
+				clash = true
+			}
 		}
 		if !clash {
 			return a, a + width - 1
@@ -461,6 +468,10 @@ func freeUDPRange(width int) (int, int) {
 func askUDPPort(st *State, def int) int {
 	for {
 		p := askInt("Hysteria2 监听端口（UDP）", def, 1, 65535)
+		if st.udpPortBusy(p, "hy2") {
+			warn("UDP %d 已经分给本脚本的其他协议了", p)
+			continue
+		}
 		if o := udpOwner(p); o != "" && o != "ours" {
 			warn("UDP %d 被 %s 占用，换一个", p, o)
 			continue
@@ -469,10 +480,10 @@ func askUDPPort(st *State, def int) int {
 	}
 }
 
-func randUDPPort() int {
+func randUDPPort(st *State) int {
 	for i := 0; i < 100; i++ {
 		p := 20000 + mrand.IntN(40000)
-		if udpOwner(p) == "" {
+		if !st.udpPortBusy(p, "hy2") && udpOwner(p) == "" {
 			return p
 		}
 	}
@@ -490,13 +501,13 @@ func newHy2(port, pub int) *Hy2 {
 	return h
 }
 
-func setHy2Range(h *Hy2, mode string) {
-	if mode == portMapped {
+func setHy2Range(st *State, h *Hy2) {
+	if st.PortMode == portMapped {
 		h.HopStart, h.HopEnd = 0, 0
 		info("使用服务商分配的 UDP 端口，Hy2 走单端口")
 	} else if h.HopStart == 0 {
 		if hopUsable() {
-			h.HopStart, h.HopEnd = freeUDPRange(r2(2000, 6000))
+			h.HopStart, h.HopEnd = freeUDPRange(st, r2(2000, 6000), h.Port)
 		} else {
 			warn("这台机器加不了 iptables 的端口转发规则，Hy2 走单端口")
 		}
@@ -535,10 +546,10 @@ func installHy2(st *State) {
 	}
 	hr()
 	info("安装 Hysteria2：gecko 混淆 + 端口跳跃，参数每台机器随机")
-	port := askUDPPort(st, randUDPPort())
+	port := askUDPPort(st, randUDPPort(st))
 	pub := askPubPort(st, port)
 	h := newHy2(port, pub)
-	setHy2Range(h, st.PortMode)
+	setHy2Range(st, h)
 	tlsHostEnsure(st)
 	st.Hy2 = h
 	fwOpenProto(fmt.Sprint(port), "udp")
@@ -566,4 +577,109 @@ func removeHy2(st *State) {
 	tlsHostRelease(st)
 	zoneRelease(st)
 	ok("Hysteria2 已卸载")
+}
+
+// ── Shadowsocks 2022（高级选项，仅中转纯落地）─────────
+var ss2022Methods = []struct {
+	name string
+	desc string
+	size int
+}{
+	{"2022-blake3-aes-128-gcm", "2022-blake3-aes-128-gcm（默认，通用、速度快）", 16},
+	{"2022-blake3-chacha20-poly1305", "2022-blake3-chacha20-poly1305（无 AES-NI 的 ARM / 老 CPU 用）", 32},
+	{"2022-blake3-aes-256-gcm", "2022-blake3-aes-256-gcm（256 位密钥）", 32},
+}
+
+func newSSPassword(method string) string {
+	n := 16
+	for _, m := range ss2022Methods {
+		if m.name == method {
+			n = m.size
+			break
+		}
+	}
+	b := make([]byte, n)
+	rand.Read(b)
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func randSSPort(st *State) int {
+	used := st.usedPorts("ss")
+	for i := 0; i < 100; i++ {
+		p := 20000 + mrand.IntN(40000)
+		if _, u := used[p]; !u && !st.udpPortBusy(p, "ss") && portOwner(p) == "" && udpOwner(p) == "" {
+			return p
+		}
+	}
+	die("找不到空闲端口")
+	return 0
+}
+
+func askSSPort(st *State, def int) int {
+	used := st.usedPorts("ss")
+	current, _ := curPorts(st, "ss")
+	for {
+		p := askInt("Shadowsocks 2022 监听端口（TCP+UDP）", def, 1, 65535)
+		if _, u := used[p]; u || st.udpPortBusy(p, "ss") {
+			warn("%d 已经分给本脚本的其他协议了", p)
+			continue
+		}
+		if o := portOwner(p); o != "" && o != "ours" && p != current {
+			warn("TCP %d 被 %s 占用，换一个", p, o)
+			continue
+		}
+		if o := udpOwner(p); o != "" && o != "ours" && p != current {
+			warn("UDP %d 被 %s 占用，换一个", p, o)
+			continue
+		}
+		return p
+	}
+}
+
+func installSS(st *State) bool {
+	if st.SS != nil {
+		warn("Shadowsocks 2022 已经装过了，改端口、换密码走管理菜单")
+		return false
+	}
+	hr()
+	warn("高危提醒：Shadowsocks 2022 没有 TLS 伪装，国内直连极易被封端口甚至封 IP！")
+	warn("它只适合放在境外落地机上给国内中转机对接，或给熟悉线路的进阶用户跑 IPv6 落地。")
+	warn("日常直连翻墙请用 Reality 偷自己、AnyTLS 或 CF WS，新手不要装这个。")
+	if !confirm("我已清楚风险，确认仅用于中转落地或进阶用途，继续安装？", false) {
+		info("已取消安装 Shadowsocks 2022")
+		return false
+	}
+	info("选择加密方式：")
+	var opts []string
+	for _, m := range ss2022Methods {
+		opts = append(opts, m.desc)
+	}
+	i := choose(opts, 1)
+	if i < 0 {
+		info("已取消")
+		return false
+	}
+	method := ss2022Methods[i].name
+	port := askSSPort(st, randSSPort(st))
+	pub := askPubPort(st, port)
+	st.SS = &SS{Port: port, PubPort: pub, Method: method, Password: newSSPassword(method)}
+	fwOpen(port)
+	fwOpenProto(fmt.Sprint(port), "udp")
+	applyAll(st)
+	ok("Shadowsocks 2022 安装完成（%s，监听 TCP+UDP %d）", method, port)
+	if st.IP4 != "" && st.IP6 != "" {
+		info("这台机器是双栈，链接里同时给了 IPv4 和 IPv6 两条节点")
+	}
+	info("甲骨文、谷歌云、AWS 这类机器，云后台安全组请同时放行 TCP 和 UDP %d", pub)
+	return true
+}
+
+func removeSS(st *State) {
+	if st.SS == nil {
+		warn("Shadowsocks 2022 没装")
+		return
+	}
+	st.SS = nil
+	applyAll(st)
+	ok("Shadowsocks 2022 已卸载")
 }

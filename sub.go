@@ -287,6 +287,39 @@ func linkWS(st *State, a CFAddr) string {
 		w.UUID, hostPort(a.Addr, a.Port), w.Host, w.Host, url.QueryEscape(w.Path), frag(a.Name))
 }
 
+type ssTarget struct {
+	addr, suffix string
+	port         int
+}
+
+func ssTargets(st *State) []ssTarget {
+	s := st.SS
+	if s == nil {
+		return nil
+	}
+	var ts []ssTarget
+	if st.IP4 != "" {
+		ts = append(ts, ssTarget{addr: st.IP4, port: s.PubPort, suffix: "-SS"})
+	}
+	if st.IP6 != "" {
+		if st.IP4 == "" {
+			ts = append(ts, ssTarget{addr: st.IP6, port: s.PubPort, suffix: "-SS"})
+		} else {
+			p6 := s.PubPort
+			if st.PortMode == portMapped {
+				p6 = s.Port
+			}
+			ts = append(ts, ssTarget{addr: st.IP6, port: p6, suffix: "-SS-IPv6"})
+		}
+	}
+	return ts
+}
+
+func linkSS(s *SS, addr string, port int, name string) string {
+	ui := base64.RawURLEncoding.EncodeToString([]byte(s.Method + ":" + s.Password))
+	return fmt.Sprintf("ss://%s@%s#%s", ui, hostPort(addr, port), frag(name))
+}
+
 type node struct {
 	name, link, clash string
 }
@@ -370,6 +403,19 @@ func buildNodes(st *State) []node {
       headers:
         Host: %s
 `, q(a.Name), q(a.Addr), a.Port, w.UUID, w.Host, q(w.Path), w.Host)})
+		}
+	}
+	if s := st.SS; s != nil {
+		for _, t := range ssTargets(st) {
+			n := base + t.suffix
+			ns = append(ns, node{n, linkSS(s, t.addr, t.port, n), fmt.Sprintf(`  - name: %s
+    type: ss
+    server: %s
+    port: %d
+    cipher: %s
+    password: %s
+    udp: true
+`, q(n), q(t.addr), t.port, s.Method, q(s.Password))})
 		}
 	}
 	return ns
@@ -497,7 +543,11 @@ func subClash(st *State) string {
 	}
 	b.WriteString("\nproxy-groups:\n")
 	b.WriteString("  - name: 节点选择\n    type: select\n    proxies: [自动选择, DIRECT]\n    include-all-proxies: true\n")
-	b.WriteString("  - name: 自动选择\n    type: url-test\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n    include-all-proxies: true\n")
+	autoExcl := ""
+	if st.SS != nil && (st.Reality != nil || st.AnyTLS != nil || st.WS != nil || st.Hy2 != nil) {
+		autoExcl = "    exclude-filter: \"-SS(-IPv6)?$\"\n"
+	}
+	b.WriteString("  - name: 自动选择\n    type: url-test\n    url: https://www.gstatic.com/generate_204\n    interval: 300\n    tolerance: 50\n    include-all-proxies: true\n" + autoExcl)
 	for _, g := range clashGroups {
 		opts := []string{"节点选择", "自动选择", "DIRECT"}
 		if g.first == "DIRECT" {

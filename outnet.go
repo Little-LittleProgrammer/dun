@@ -156,21 +156,9 @@ func udpBusy(p int) bool {
 // WireGuard 用固定的本地 UDP 端口。WARP 入口是任播，按来源端口分到不同后端；
 // 每次重启换端口，有时会落到另一台机器上，旧会话没过期前新握手一直不理，实测要等一分多钟
 func pickWGPort(st *State) int {
-	used := map[int]bool{}
-	for _, o := range st.Outbounds {
-		if p := toInt(o.Config["listen_port"]); p > 0 {
-			used[p] = true
-		}
-	}
-	if h := st.Hy2; h != nil {
-		used[h.Port] = true
-	}
 	for i := 0; i < 100; i++ {
 		p := 20000 + mrand.IntN(40000)
-		if h := st.Hy2; h != nil && h.HopStart > 0 && p >= h.HopStart && p <= h.HopEnd {
-			continue
-		}
-		if !used[p] && udpOwner(p) == "" && !udpBusy(p) {
+		if !st.udpPortBusy(p, "") && udpOwner(p) == "" && !udpBusy(p) {
 			return p
 		}
 	}

@@ -37,12 +37,14 @@ dun
 不想进菜单也可以直接敲命令：
 
 ```bash
-dun install reality      # 只装一个，reality / anytls / ws / all / hy2
+dun install reality      # 只装一个，reality / anytls / ws / all / hy2 / ss（ss 不在 all 里）
 dun links                # 再看一遍订阅和链接
 dun log                  # 看日志
 dun syncip               # 机器换了 IP 以后同步解析
 dun uninstall            # 全部卸载
 ```
+
+菜单第 22 项（`dun install ss`）提供 Shadowsocks 2022 高级选项，不需要域名和 Cloudflare，双栈机器会同时给出 IPv4 和 IPv6 两条链接。这个协议没有 TLS 伪装，国内直连极易被封端口或 IP，只建议放在境外落地机上给中转机对接，日常直连请用 Reality、AnyTLS 或 CF WS。
 
 ## 订阅
 

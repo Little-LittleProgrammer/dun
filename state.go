@@ -92,6 +92,14 @@ type WS struct {
 	Backup   []DNSRecord `json:"backup,omitempty"`
 }
 
+// 高级选项：Shadowsocks 2022，仅建议用于中转纯落地或懂线路的 IPv6 场景
+type SS struct {
+	Port     int    `json:"port"` // TCP + UDP
+	PubPort  int    `json:"pub_port"`
+	Method   string `json:"method"`
+	Password string `json:"password"`
+}
+
 // Mode 为空是假登录页，proxy 是反代 URL
 type Disguise struct {
 	Mode string `json:"mode,omitempty"`
@@ -142,6 +150,7 @@ type State struct {
 	AnyTLS    *AnyTLS     `json:"anytls,omitempty"`
 	WS        *WS         `json:"ws,omitempty"`
 	Hy2       *Hy2        `json:"hy2,omitempty"`
+	SS        *SS         `json:"ss,omitempty"`
 	Disguise  Disguise    `json:"disguise"`
 	Token     string      `json:"token,omitempty"`
 	CFIP      CFIPOpt     `json:"cfip"`
@@ -170,7 +179,7 @@ func (s *State) save() {
 }
 
 func (s *State) installed() bool {
-	return s.Reality != nil || s.AnyTLS != nil || s.WS != nil || s.Hy2 != nil
+	return s.Reality != nil || s.AnyTLS != nil || s.WS != nil || s.Hy2 != nil || s.SS != nil
 }
 
 // 节点域名和证书被谁用着

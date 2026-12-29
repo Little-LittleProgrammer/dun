@@ -144,7 +144,7 @@ func routeMenu(st *State) {
 // ── 出站 ─────────────────────────────────────────────
 
 var reservedNames = map[string]bool{"direct": true, "block": true, "reject": true, "dns": true, "reality": true,
-	"anytls": true, "hy2": true, "ws": true, testTag: true, "直连": true, "拦截": true}
+	"anytls": true, "hy2": true, "ws": true, "ss2022": true, testTag: true, "直连": true, "拦截": true}
 
 func cleanName(s string) string {
 	var b strings.Builder

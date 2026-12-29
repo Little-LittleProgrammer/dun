@@ -329,10 +329,30 @@ func (s *State) usedPorts(skip string) map[int]string {
 			m[s.WS.Port] = "ws"
 		}
 	}
+	if s.SS != nil && skip != "ss" {
+		m[s.SS.Port] = "ss"
+	}
 	if s.TestPort > 0 {
 		m[s.TestPort] = "test"
 	}
 	return m
+}
+
+func (s *State) udpPortBusy(p int, skip string) bool {
+	if s.Hy2 != nil && skip != "hy2" {
+		if p == s.Hy2.Port || (s.Hy2.HopStart > 0 && p >= s.Hy2.HopStart && p <= s.Hy2.HopEnd) {
+			return true
+		}
+	}
+	if s.SS != nil && skip != "ss" && p == s.SS.Port {
+		return true
+	}
+	for _, o := range s.Outbounds {
+		if lp := toInt(o.Config["listen_port"]); lp > 0 && p == lp {
+			return true
+		}
+	}
+	return false
 }
 
 func randPort(st *State, avoid ...int) int {
@@ -360,6 +380,8 @@ func curPorts(st *State, key string) (int, int) {
 		return st.WS.Port, st.WS.PubPort
 	case key == "hy2" && st.Hy2 != nil:
 		return st.Hy2.Port, st.Hy2.PubPort
+	case key == "ss" && st.SS != nil:
+		return st.SS.Port, st.SS.PubPort
 	}
 	return 0, 0
 }
@@ -397,7 +419,7 @@ func hasLocalIP(ip string, addrs []net.Addr) bool {
 }
 
 func (st *State) hasMappedPorts() bool {
-	for _, key := range []string{"reality", "anytls", "ws", "hy2"} {
+	for _, key := range []string{"reality", "anytls", "ws", "hy2", "ss"} {
 		port, pub := curPorts(st, key)
 		if pub > 0 && pub != port {
 			return true

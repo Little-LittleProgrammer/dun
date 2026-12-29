@@ -73,7 +73,11 @@ func proxyHandler(raw string) http.Handler {
 		return loginHandler(0)
 	}
 	origin := target.Scheme + "://" + target.Host
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 20 * time.Second
+	tr.IdleConnTimeout = 60 * time.Second
 	return &httputil.ReverseProxy{
+		Transport: tr,
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
 			r.Out.Host = target.Host
@@ -165,18 +169,39 @@ func serveSub(w http.ResponseWriter, clash bool) {
 	io.WriteString(w, subV2ray(st))
 }
 
+func newRealityServer(st *State, ch *certHolder) *http.Server {
+	return &http.Server{
+		Handler:           siteHandler(st, false),
+		TLSConfig:         &tls.Config{GetCertificate: ch.get, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}},
+		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout:  30 * time.Second,
+			PingTimeout:      15 * time.Second,
+			WriteByteTimeout: 30 * time.Second,
+		},
+		ErrorLog: quietLog,
+	}
+}
+
+func newWSServer(st *State) *http.Server {
+	return &http.Server{
+		Handler:           siteHandler(st, true),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		ErrorLog:          quietLog,
+	}
+}
+
 func serve() {
 	detectOS()
 	st := loadState()
 	errs := make(chan error, 4)
 	if st.Reality != nil && st.TLS != nil {
 		ch := &certHolder{}
-		srv := &http.Server{
-			Handler:           siteHandler(st, false),
-			TLSConfig:         &tls.Config{GetCertificate: ch.get, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}},
-			ReadHeaderTimeout: 15 * time.Second,
-			ErrorLog:          quietLog,
-		}
+		srv := newRealityServer(st, ch)
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", st.Reality.Fallback))
 		if err != nil {
 			log.Fatalf("伪装站监听失败: %v", err)
@@ -188,7 +213,7 @@ func serve() {
 		hopApply(st) // 重启机器后 nat 表是空的，这里补上
 	}
 	if st.WS != nil {
-		srv := &http.Server{Handler: siteHandler(st, true), ReadHeaderTimeout: 15 * time.Second, ErrorLog: quietLog}
+		srv := newWSServer(st)
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", st.WS.Port))
 		if err != nil {
 			log.Fatalf("WS 端口监听失败: %v", err)
