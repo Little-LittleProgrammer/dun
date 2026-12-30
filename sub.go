@@ -287,6 +287,39 @@ func linkWS(st *State, a CFAddr) string {
 		w.UUID, hostPort(a.Addr, a.Port), w.Host, w.Host, url.QueryEscape(w.Path), frag(a.Name))
 }
 
+type ssTarget struct {
+	addr, suffix string
+	port         int
+}
+
+func ssTargets(st *State) []ssTarget {
+	s := st.SS
+	if s == nil {
+		return nil
+	}
+	var ts []ssTarget
+	if st.IP4 != "" && st.NodeMode != "ipv6" {
+		ts = append(ts, ssTarget{addr: st.IP4, port: s.PubPort, suffix: "-SS"})
+	}
+	if st.IP6 != "" && st.NodeMode != "ipv4" {
+		if st.IP4 == "" {
+			ts = append(ts, ssTarget{addr: st.IP6, port: s.PubPort, suffix: "-SS"})
+		} else {
+			p6 := s.PubPort
+			if st.PortMode == portMapped {
+				p6 = s.Port
+			}
+			ts = append(ts, ssTarget{addr: st.IP6, port: p6, suffix: "-SS-IPv6"})
+		}
+	}
+	return ts
+}
+
+func linkSS(s *SS, addr string, port int, name string) string {
+	ui := base64.RawURLEncoding.EncodeToString([]byte(s.Method + ":" + s.Password))
+	return fmt.Sprintf("ss://%s@%s#%s", ui, hostPort(addr, port), frag(name))
+}
+
 type node struct {
 	name, link, clash string
 }
@@ -429,6 +462,19 @@ func buildNodes(st *State) []node {
 `, q(a.Name), q(a.Addr), a.Port, w.UUID, w.Host, q(w.Path), w.Host)})
 		}
 	}
+	if s := st.SS; s != nil {
+		for _, t := range ssTargets(st) {
+			n := base + t.suffix
+			ns = append(ns, node{n, linkSS(s, t.addr, t.port, n), fmt.Sprintf(`  - name: %s
+    type: ss
+    server: %s
+    port: %d
+    cipher: %s
+    password: %s
+    udp: true
+`, q(n), q(t.addr), t.port, s.Method, q(s.Password))})
+		}
+	}
 	return ns
 }
 
@@ -507,6 +553,20 @@ dns:
     - https://1.12.12.12/dns-query
 `
 
+// 仅给默认的自动选择组补充过滤，保留用户在配置文件中指定的过滤条件。
+func excludeSSFromAuto(rules string) string {
+	const header = "  - name: 自动选择\n    type: url-test\n"
+	before, after, found := strings.Cut(rules, header)
+	if !found {
+		return rules
+	}
+	group, _, _ := strings.Cut(after, "\n  - ")
+	if strings.Contains(group, "exclude-filter:") {
+		return rules
+	}
+	return before + header + "    exclude-filter: \"-SS(-IPv6)?$\"\n" + after
+}
+
 func subClash(st *State, path string) (string, error) {
 	rules, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -525,7 +585,11 @@ func subClash(st *State, path string) (string, error) {
 		b.WriteString(n.clash)
 	}
 	b.WriteString("\n")
-	b.Write(rules)
+	if st.SS != nil && (st.Reality != nil || st.AnyTLS != nil || st.WS != nil || st.Hy2 != nil) {
+		b.WriteString(excludeSSFromAuto(string(rules)))
+	} else {
+		b.Write(rules)
+	}
 	return b.String(), nil
 }
 

@@ -37,12 +37,14 @@ dun
 不想进菜单也可以直接敲命令：
 
 ```bash
-dun install reality      # 只装一个，reality / anytls / ws / all / hy2
+dun install reality      # 只装一个，reality / anytls / ws / all / hy2 / ss（ss 不在 all 里）
 dun links                # 再看一遍订阅和链接
 dun log                  # 看日志
 dun syncip               # 机器换了 IP 以后同步解析
 dun uninstall            # 全部卸载
 ```
+
+菜单第 23 项（`dun install ss`）提供 Shadowsocks 2022 高级选项，无需域名和 Cloudflare。双栈机器默认同时给出 IPv4 和 IPv6 两条链接，也可在菜单 22 单选地址族。与其他协议一起使用时，Clash 默认的「自动选择」组会排除 SS 节点。这个协议没有 TLS 伪装，国内直连极易被封端口或 IP，只建议放在境外落地机上给中转机对接，日常直连请用 Reality、AnyTLS 或 CF WS。
 
 ## 订阅
 
@@ -280,6 +282,7 @@ dun route rm 2
 | 20 | 全部卸载 |
 | 21 | 原生出站、WARP、落地代理、分流规则、出口检测和故障切换 |
 | 22 | 选择直连节点的订阅地址模式 |
+| 23 | 安装 Shadowsocks 2022（高级选项） |
 
 ## 常见问题
 
@@ -413,3 +416,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main
 ```
 
 打 `v*` 的 tag 推上去，GitHub Actions 会自动编译 amd64、arm64 两个版本并发布 Release。
+
+## 许可
+
+本项目采用 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE) 许可：对除 Anthropic 及其模型与爬虫以外的所有人按 MIT 条款开放。

@@ -30,13 +30,13 @@ func TestCloudPortMapping(t *testing.T) {
 	t.Cleanup(func() { hopUsable = oldHop })
 	hopUsable = func() bool { return true }
 	h := &Hy2{}
-	setHy2Range(h, st.PortMode)
+	setHy2Range(&st, h)
 	if h.HopStart <= 0 || h.HopEnd <= h.HopStart {
 		t.Fatal("独享公网实例没有分配跳跃范围")
 	}
 	hopUsable = func() bool { return false }
 	h = &Hy2{}
-	setHy2Range(h, st.PortMode)
+	setHy2Range(&st, h)
 	if h.HopStart != 0 {
 		t.Fatal("加不了 nat 规则时不该分配跳跃范围")
 	}
@@ -87,7 +87,7 @@ func TestLimitedUDPPorts(t *testing.T) {
 		t.Fatalf("同号映射端口 = %d", got)
 	}
 	h := &Hy2{HopStart: 20000, HopEnd: 21000}
-	setHy2Range(h, st.PortMode)
+	setHy2Range(st, h)
 	if h.HopStart != 0 || h.HopEnd != 0 {
 		t.Fatal("受限映射启用了跳跃")
 	}
